@@ -1,7 +1,7 @@
 """Administrator policy drafts, publication and optimistic concurrency.
 
 Drafts share the existing table but never replace a live published snapshot.
-Only Service.admin calls this module, after checking the administrator claim.
+Service.admin calls this module after checking the route and action permissions.
 """
 import base64
 import json
@@ -9,23 +9,21 @@ import re
 from uuid import uuid4
 
 try:
+    from . import policy_versions as versions
     from .policy_conflicts import review as conflict_review
     from .service import Problem, now, text, encode
     from .policy_validity import bounds, state as validity_state, DATE_FIELDS
 except ImportError:
+    import policy_versions as versions
     from policy_conflicts import review as conflict_review
     from service import Problem, now, text, encode
     from policy_validity import bounds, state as validity_state, DATE_FIELDS
-
-FIELDS = ("title", "category", "content", "keywords", *DATE_FIELDS)
-
 
 def revision(item):
     return item.get("revision") or item.get("updated_at") or "legacy"
 
 
-def snapshot(item):
-    return {key: item[key] for key in FIELDS if key in item}
+snapshot = versions.snapshot
 
 
 def detail(item):
@@ -35,6 +33,10 @@ def detail(item):
             "current": snapshot(item) if item.get("content") else None,
             "previous_publication": item.get("previous_publication"),
             "draft": snapshot(item["draft_data"]) if item.get("draft_data") else None,
+            "draft_state": item.get("draft_state", "draft") if item.get("draft_data") else None,
+            "draft_version_id": item.get("draft_version_id"),
+            "current_version_id": versions.version_id(item) if item.get("content") or item.get("current_version_id") else None,
+            "version_number": item.get("version_number"),
             "updated_at": item.get("edited_at", item.get("updated_at")), "published_at": item.get("published_at")}
 
 
@@ -136,23 +138,38 @@ def handle(service, method, path, owner, data, params, request_id):
             raise Problem(404, "Policy not found")
         if params.get("review") == "deadlines":
             return {"revision": revision(current), **conflict_review(service, current)}
+        if "version_id" in params:
+            return versions.view(current, versions.exact(service, current, params["version_id"]), internal=True)
+        if params.get("history") == "true":
+            return versions.history(service, current, params)
         return detail(current)
     if method not in ("PATCH", "PUT", "DELETE"):
         raise Problem(405, "Method not allowed")
-    # Legacy creation remains supported; existing policies require a revision for edits.
+    if method == "PUT":
+        raise Problem(409, "Direct publication is disabled; save a draft, request approval and publish")
+    if current and current.get("publication_state") == "deleted":
+        raise Problem(409, "Retired policy IDs cannot be edited or reused")
     expected = data.get("expected_revision")
     if method == "DELETE" and expected is None and current:
         expected = revision(current)
     condition = expected_condition(current, expected)
     if method == "DELETE":
-        service.policy_change(owner, "policy.delete", policy_id, request_id, condition=condition)
+        if current is None:
+            raise Problem(404, "Policy not found")
+        writes = versions.preserve_legacy(service, current)
+        tombstone = None
+        if current.get("content") and (current.get("current_version_id") or versions.legacy_snapshot(current)):
+            tombstone = {"policy_id": policy_id, "publication_state": "deleted",
+                         "current_version_id": versions.version_id(current), "version_number": current.get("version_number", 0),
+                         "revision": uuid4().hex, "updated_at": now()}
+        service.policy_change(owner, "policy.delete", policy_id, request_id, item=tombstone, condition=condition, version_writes=writes)
         return {"deleted": True}
-    action = data.get("action") if method == "PATCH" else "legacy_publish"
-    if action not in {"save_draft", "restore_previous", "publish", "archive", "discard_draft", "legacy_publish"}:
-        raise Problem(400, "Unknown policy action")
-    if not current and action not in {"save_draft", "legacy_publish"}:
+    action = data["action"]
+    if not current and action != "save_draft":
         raise Problem(404, "Policy not found")
     item = dict(current or {"policy_id": policy_id, "publication_state": "draft"})
+    writes = []
+    stamp = now()
     if action == "save_draft":
         item["draft_data"] = content(data.get("draft"), item.get("draft_data") or item)
     elif action == "restore_previous":
@@ -162,14 +179,45 @@ def handle(service, method, path, owner, data, params, request_id):
         if item.get("draft_data"):
             raise Problem(409, "Discard or publish the existing draft before restoring")
         item["draft_data"] = content(previous["snapshot"])
-    elif action in {"publish", "legacy_publish"}:
-        fields = content(data, item) if action == "legacy_publish" else item.get("draft_data")
-        if fields is None and item.get("publication_state") == "archived" and item.get("content"):
-            fields = snapshot(item)
-        if fields is None:
-            raise Problem(409, "Save a draft before publishing")
-        # Revalidate even stored drafts before indexing; clear removed bounds.
-        fields = content(fields)
+    elif action == "submit_review":
+        if not item.get("draft_data") or item.get("draft_state", "draft") != "draft":
+            raise Problem(409, "Save a draft before submitting for review")
+        if not item.get("draft_version_id"):
+            item["draft_version_id"] = versions.new_id(int(item.get("version_number", 0)) + 1)
+        item.setdefault("draft_author", owner)
+        item["draft_state"] = "in_review"
+    elif action in ("approve", "reject_review"):
+        if item.get("draft_state") != "in_review" or not item.get("draft_data"):
+            raise Problem(409, "A draft must be in review")
+        if owner == item.get("draft_author"):
+            raise Problem(403, "The draft author cannot review their own draft")
+        if action == "approve":
+            item["draft_approval"] = {"actor": owner, "at": stamp, "version_id": item["draft_version_id"],
+                                      "content_checksum": versions.checksum(item["draft_data"])}
+            item["draft_state"] = "approved"
+        else:
+            item["draft_state"] = "draft"
+    elif action == "publish":
+        approval = item.get("draft_approval", {})
+        if not item.get("draft_data") or item.get("draft_state") != "approved":
+            raise Problem(409, "The exact draft must be approved before publication")
+        fields = content(item["draft_data"])
+        if (approval.get("version_id") != item.get("draft_version_id") or not approval.get("actor")
+                or approval["actor"] == item.get("draft_author") or approval.get("content_checksum") != versions.checksum(fields)):
+            raise Problem(409, "The exact draft must be approved before publication")
+        previous_version = versions.version_id(item) if item.get("content") and (
+            item.get("current_version_id") or versions.legacy_snapshot(item)) else None
+        number = int(item.get("version_number", 0)) + 1
+        frozen = {"policy_id": policy_id, "version_id": item["draft_version_id"], "version_number": number,
+                  "fields": fields, "content_checksum": approval["content_checksum"], "published_at": stamp,
+                  "author": item["draft_author"], "published_by": owner, "approval": approval,
+                  "supersedes_version_id": previous_version}
+        if previous_version and item.get("publication_state") == "archived":
+            if item.get("archived_at"):
+                frozen["preceding_archive_at"] = item["archived_at"]
+            else:
+                frozen["preceding_archive_unknown"] = True
+        writes = [*versions.preserve_legacy(service, current), versions.put_snapshot(service, frozen)]
         if item.get("content") and snapshot(item) != fields:
             item["previous_publication"] = {
                 "snapshot": snapshot(item),
@@ -181,21 +229,31 @@ def handle(service, method, path, owner, data, params, request_id):
             item.pop(field, None)
         item.update(indexed(fields))
         item.pop("draft_data", None)
-        item.update(publication_state="published", published_at=now(), published_by=owner)
+        item.pop("archived_at", None)
+        item.update(publication_state="published", published_at=stamp, published_by=owner,
+                    current_version_id=frozen["version_id"], version_number=number)
     elif action == "archive":
         if item.get("publication_state") != "published":
             raise Problem(409, "Only a published policy can be archived")
+        writes = versions.preserve_legacy(service, current)
         item["publication_state"] = "archived"
+        item["archived_at"] = stamp
     elif action == "discard_draft":
         if not item.get("draft_data"):
             raise Problem(409, "No draft to discard")
         item.pop("draft_data")
         if not item.get("content"):
             item["publication_state"] = "archived"
-    stamp = now()
+    if action in ("save_draft", "restore_previous"):
+        item.update(draft_state="draft", draft_author=owner,
+                    draft_version_id=versions.new_id(int(item.get("version_number", 0)) + 1))
+        item.pop("draft_approval", None)
+    if action in ("publish", "discard_draft"):
+        for key in ("draft_state", "draft_author", "draft_version_id", "draft_approval"):
+            item.pop(key, None)
     item.update(edited_at=stamp, updated_by=owner, revision=uuid4().hex)
-    if current is None or action not in {"save_draft", "restore_previous", "discard_draft"}:
+    if current is None or action in {"publish", "archive"}:
         item["updated_at"] = stamp
-    audit_action = {"save_draft": "policy.draft", "restore_previous": "policy.restore_previous", "publish": "policy.publish", "legacy_publish": "policy.put", "archive": "policy.archive", "discard_draft": "policy.discard_draft"}[action]
-    service.policy_change(owner, audit_action, policy_id, request_id, item, condition=condition)
+    audit_action = "policy." + ("draft" if action == "save_draft" else action)
+    service.policy_change(owner, audit_action, policy_id, request_id, item, condition=condition, version_writes=writes)
     return {"saved": True, **detail(item)}

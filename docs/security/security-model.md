@@ -1,0 +1,11 @@
+# Security model
+
+The browser and uploaded content are untrusted. API Gateway validates the Cognito JWT. Application actions require the verified subject and ID token type. Private documents, history and customer tickets use owner-scoped access. Staff, policy, publication and audit routes check separate capabilities from verified Cognito group claims. S3 denies public access and sends private objects through scoped presigned operations. The isolated parser receives a time-limited source URL. See the [role and route matrix](authorization.md) for the current grant and migration model.
+
+Submit checks the owned quarantine key before reading S3 and verifies the pinned bytes. Deduplication uses a private owner-scoped DynamoDB key. Digests, claim IDs and duplicate receipts are excluded from public document metadata. The worker logs fixed failure categories for dispatch and batch failures without object keys, record IDs or exception payloads. See [ingestion and deletion controls](../architecture/pdf-ingestion.md).
+
+The [offline RAG benchmark](../ai/rag-evaluation.md) uses synthetic authorizer claims and checks permission and owner boundaries before model context construction. Reports include outcome counts and exclude source payloads. A recorded archive gap or broken chronological chain blocks dated lookup instead of selecting an unrelated snapshot.
+
+Future access model: bind subject, tenant and role to a server-side membership record. Check resource and tenant ownership at API, worker and index query boundaries. Do not accept tenant or permissions from AI output. Treat model text as untrusted; validate schemas, source references and authorization before returning an answer. Keep policy publication and approval out of the model tool interface.
+
+Operational logs should contain service metadata, not queries, document text, account identifiers, signed URLs, tokens or provider exception bodies. Keep audit identity separate in access-controlled records. Global inference can process eligible excerpts outside Singapore; confirm residency and classification requirements before admitting enterprise documents. Plan MFA and limited roles before broadening administration. Test role escalation denial, stale writes, private content deletion and cross-tenant isolation before rollout.

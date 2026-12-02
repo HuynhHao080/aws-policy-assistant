@@ -5,7 +5,7 @@ from policy_assistant import app
 from policy_assistant.shop import KEY
 from tests.unit.test_public_app import services,request,event  # noqa: F401
 
-ADMIN={"cognito:groups":["administrators"]}
+ADMIN={"cognito:groups":["policy-editors", "policy-publishers", "security-auditors"]}
 DRAFT={"shop_name":"DEMO shop", "support_email":"", "support_phone":"", "support_hours":"", "returns_instructions":"", "support_message":"Fictional fixture", "mode":"demo"}
 
 
@@ -95,6 +95,6 @@ def test_every_shop_route_explicitly_requires_the_gateway_authorizer():
         return loader.construct_mapping(node)
     Loader.add_multi_constructor("!",tag)
     template=yaml.load((Path(__file__).resolve().parents[2]/"template.yaml").read_text(encoding="utf-8"),Loader=Loader)
-    events=template["Resources"]["PolicyAssistantFunction"]["Properties"]["Events"]
-    for name in ["ShopProfile","AdminShopProfile","AdminEditShopProfile"]:
-        assert events[name]["Properties"]["Auth"]["Authorizer"]=="PolicyAssistantAuthorizer"
+    paths = template["Resources"]["PolicyAssistantApi"]["Properties"]["DefinitionBody"]["paths"]
+    for method, path in (("get", "/shop"), ("get", "/admin/shop"), ("patch", "/admin/shop")):
+        assert paths[path][method]["security"] == [{"PolicyAssistantAuthorizer": []}]

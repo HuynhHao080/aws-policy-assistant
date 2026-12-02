@@ -8,6 +8,12 @@ on:
     branches: [main, master]
   pull_request:
     branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      use_verified_python_snapshot:
+        description: Use the dated Python dependency snapshot as constraints
+        type: boolean
+        default: false
 
 jobs:
   build-and-test:
@@ -19,12 +25,18 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install dependencies
+        env:
+          USE_VERIFIED_PYTHON_SNAPSHOT: ${{ inputs.use_verified_python_snapshot }}
         run: |
-          pip install -r policy_assistant/requirements.txt -r tests/requirements.txt
+          constraints=()
+          if [[ "$USE_VERIFIED_PYTHON_SNAPSHOT" == "true" ]]; then
+            constraints=(-c docs/reproducibility/requirements-verified-2026-11-05.txt)
+          fi
+          python -m pip install "${constraints[@]}" -r policy_assistant/requirements.txt -r tests/requirements.txt
       - uses: aws-actions/setup-sam@v2
       - uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '22.22.2'
       - name: Install frontend dependencies
         run: npm ci --prefix frontend --ignore-scripts
       - name: Build frontend
@@ -33,6 +45,12 @@ jobs:
         run: sam build --template-file template.yaml
       - name: Unit tests
         run: python -m pytest tests -v --tb=short
+      - name: Offline retrieval and citation regression
+        run: python -m evaluation.run --mode offline
+      - name: Offline conflict and orchestration regression
+        run: |
+          python -m evaluation.orchestration --suite conflict
+          python -m evaluation.orchestration --suite workflow
       - name: Frontend workflow checks
         run: npm test --prefix frontend
       - name: SAM validate

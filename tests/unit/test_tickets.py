@@ -5,7 +5,7 @@ import pytest
 from policy_assistant import app
 from tests.unit.test_public_app import services, request, run_worker  # noqa: F401
 
-ADMIN = {"cognito:groups": ["administrators"]}
+ADMIN = {"cognito:groups": ["support-operators", "security-auditors", "organization-admins"]}
 
 
 @pytest.fixture

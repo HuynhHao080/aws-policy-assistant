@@ -28,23 +28,29 @@ export function createApi(base, getToken, fetcher = fetch, sessionKey = () => nu
 export function validatePdf(file) {
   if (!file || !/\.pdf$/i.test(file.name) || !file.size || file.size > 10 * 1024 * 1024) throw new Error('Chọn PDF có dữ liệu, không quá 10 MiB.');
 }
-export async function uploadPdf(api, file, fetcher = fetch) {
+export async function submitPdf(api, docId, key) {
+  const result=await api('/documents/submit',{method:'POST',body:{doc_id:docId,s3_key:key}});
+  if(typeof result?.doc_id!=='string'||!result.doc_id)throw new Error('Chưa xác nhận được tài liệu đã gửi.');
+  return result.doc_id;
+}
+export async function uploadPdf(api, file, fetcher = fetch, {keepSeparate=false} = {}) {
   validatePdf(file);
-  const session = await api('/documents/upload-session', {method:'POST',body:{filename:file.name}});
+  const session = await api('/documents/upload-session', {
+    method:'POST',body:{filename:file.name,...(keepSeparate?{keep_separate:true}:{})},
+  });
   if (!session.doc_id || !session.s3_key || !session.upload_fields || new URL(session.upload_url).protocol !== 'https:') throw new Error('Phiên tải lên không hợp lệ.');
   const form = new FormData();
   for (const [key,value] of Object.entries(session.upload_fields)) form.append(key,value);
   form.append('file',file);
   const response = await fetcher(session.upload_url,{method:'POST',body:form,credentials:'omit',referrerPolicy:'no-referrer',redirect:'error',signal:AbortSignal.timeout(120000)});
   if (!response.ok) throw new Error(`Tải file chưa thành công (HTTP ${response.status}).`);
-  try { await api('/documents/submit',{method:'POST',body:{doc_id:session.doc_id,s3_key:session.s3_key}}); }
+  try { return await submitPdf(api, session.doc_id, session.s3_key); }
   catch (error) {
     throw Object.assign(new Error(`Mã tài liệu: ${session.doc_id}. File đã tải lên; dùng Gửi xử lý trong thư viện để thử lại.`, {cause: error}), {
       status: error.status,
       uploadedDocId: session.doc_id,
     });
   }
-  return session.doc_id;
 }
 export const statusText = {awaiting_upload:'Chờ gửi xử lý',pending:'Đang chờ',processing:'Đang đọc PDF',ocr_pending:'Đang nhận dạng chữ (OCR)',processed:'Sẵn sàng',failed:'Không xử lý được',deleting:'Đang xóa',deleted:'Đã xóa'};
 
@@ -53,9 +59,11 @@ export const pdfErrorText = {
   encrypted_pdf: 'PDF có mật khẩu. Hãy tải bản không mã hóa.',
   active_pdf_content: 'PDF có nội dung tương tác. Hãy xuất bản PDF tĩnh rồi tải lại.',
   pdf_size_limit: 'Tệp vượt 10 MiB. Hãy nén hoặc chia nhỏ PDF.',
+  pdf_integrity_mismatch: 'Không xác minh được nội dung PDF. Hãy tải tệp lên lại.',
   pdf_page_limit: 'PDF vượt 100 trang. Hãy chia tài liệu thành nhiều tệp.',
   pdf_text_limit: 'Văn bản quá dài. Hãy chia PDF theo từng phần.',
   ocr_page_limit: 'PDF scan vượt 10 trang. Hãy chia nhỏ hoặc xuất bản có văn bản.',
+  ocr_disabled: 'OCR đang tắt. Hãy tải bản PDF có lớp văn bản.',
   ocr_no_text: 'OCR không đọc được chữ. Hãy kiểm tra chất lượng bản scan.',
   ocr_failed: 'OCR xử lý thất bại. Hãy thử bản scan rõ hơn hoặc PDF có văn bản.',
   scanned_pdf_requires_ocr: 'PDF scan cần nhận dạng chữ. Hãy dùng PDF có văn bản.',

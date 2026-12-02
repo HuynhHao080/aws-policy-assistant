@@ -3,8 +3,9 @@ import json
 import pytest
 from policy_assistant import app
 from tests.unit.test_public_app import services, ai, request  # noqa: F401
+from tests.unit.policy_workflow import publish_draft
 
-ADMIN = {"cognito:groups": ["administrators"]}
+ADMIN = {"cognito:groups": ["policy-editors", "policy-publishers", "security-auditors"]}
 PATH = "/admin/policies/PILOT-EDIT"
 FIELDS = {"title": "Refund policy", "category": "Support", "content": "Refund within 30 days.", "keywords": ["refund"]}
 
@@ -19,7 +20,7 @@ def change(action, revision=None, draft=None):
 def publish():
     code, draft = change("save_draft", draft=FIELDS)
     assert code == 200
-    code, live = change("publish", draft["revision"])
+    code, live = publish_draft(PATH, draft["revision"])
     assert code == 200
     return live
 
@@ -60,7 +61,7 @@ def test_editing_draft_preserves_live_snapshot_and_does_not_leak_into_search_or_
     assert request("/policies", params={"keyword": "PRIVATE-DRAFT-MARKER"})[1]["policies"] == []
     assert request("/ask", "POST", data={"question": "Refund deadline?"})[0] == 200
     assert "PRIVATE-DRAFT-MARKER" not in json.dumps(ai.calls)
-    code, published = change("publish", edited["revision"])
+    code, published = publish_draft(PATH, edited["revision"])
     assert code == 200 and published["draft"] is None
     assert request("/policies/PILOT-EDIT")[1]["content"] == private["content"]
 
@@ -76,7 +77,10 @@ def test_archive_restore_and_discard_are_reversible_and_audited(services, monkey
     assert code == 200 and archived["publication_state"] == "archived"
     assert request("/policies/PILOT-EDIT")[0] == 404
     assert request("/policies", params={"keyword": "refund"})[1]["policies"] == []
-    code, restored = change("publish", archived["revision"])
+    assert change("publish", archived["revision"])[0] == 409
+    code, new_draft = change("save_draft", archived["revision"], live["current"])
+    assert code == 200
+    code, restored = publish_draft(PATH, new_draft["revision"])
     assert code == 200 and restored["current"] == live["current"]
     actions = {e["action"] for e in request("/admin/audit", claims=ADMIN)[1]["events"]}
     assert {"policy.draft", "policy.publish", "policy.archive", "policy.discard_draft"}.issubset(actions)
@@ -109,11 +113,10 @@ def test_atomic_condition_detects_race_after_read_and_does_not_write_audit(servi
     assert request("/admin/audit", claims=ADMIN)[1]["events"] == before
 
 
-def test_legacy_publication_can_create_but_existing_edits_need_revision(services):
-    assert request(PATH, "PUT", data=FIELDS, claims=ADMIN)[0] == 200
-    assert request(PATH, "PUT", data=dict(FIELDS, content="Overwrite"), claims=ADMIN)[0] == 409
-    version = request(PATH, claims=ADMIN)[1]["revision"]
-    assert request(PATH, "PUT", data={**FIELDS, "expected_revision": version}, claims=ADMIN)[0] == 200
+def test_legacy_direct_publication_cannot_bypass_review(services):
+    assert request(PATH, "PUT", data=FIELDS, claims=ADMIN)[0] == 409
+    live = publish()
+    assert request(PATH, "PUT", data={**FIELDS, "expected_revision": live["revision"]}, claims=ADMIN)[0] == 409
 
 
 def test_existing_legacy_item_with_timestamp_gets_concurrency_protection(services):
@@ -161,7 +164,7 @@ def test_previous_publication_can_only_be_restored_as_private_draft(services, mo
     revised = dict(FIELDS, content="Refund within 60 days.")
     status, draft = change("save_draft", first["revision"], revised)
     assert status == 200
-    status, second = change("publish", draft["revision"])
+    status, second = publish_draft(PATH, draft["revision"])
     assert status == 200
     assert second["previous_publication"]["snapshot"] == first["current"]
     customer = request("/policies/PILOT-EDIT")[1]
@@ -174,7 +177,7 @@ def test_previous_publication_can_only_be_restored_as_private_draft(services, mo
     assert change("restore_previous", restored["revision"])[0] == 409
     assert request("/policies/PILOT-EDIT")[1] == customer
     assert request("/admin/audit", claims=ADMIN)[1]["events"][0]["action"] == "policy.restore_previous"
-    status, reverted = change("publish", restored["revision"])
+    status, reverted = publish_draft(PATH, restored["revision"])
     assert status == 200 and reverted["current"] == first["current"]
     assert reverted["previous_publication"]["snapshot"]["content"] == revised["content"]
 
@@ -207,7 +210,7 @@ def test_deadline_review_reports_changed_added_and_removed_terms(services):
     original = {**FIELDS, "content": "Expense deadline: 7 days\nAppeal deadline: 5 days\nResponse deadline: 3 days"}
     status, draft = change("save_draft", draft=original)
     assert status == 200
-    status, live = change("publish", draft["revision"])
+    status, live = publish_draft(PATH, draft["revision"])
     assert status == 200
     amended = {**FIELDS, "content": "Expense deadline: 14 days\nApproval deadline: 2 business days\nResponse deadline: 3 days"}
     status, draft = change("save_draft", live["revision"], amended)

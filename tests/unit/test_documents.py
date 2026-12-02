@@ -1,6 +1,7 @@
 """Offline contract tests using real boto3 calls against moto services."""
 import base64
 import json
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import boto3
@@ -8,15 +9,43 @@ import pytest
 from moto import mock_aws
 from botocore.exceptions import ClientError
 
-from policy_assistant import app
+from policy_assistant import app, pipeline
 from tests.unit.pdf_fixture import pdf_bytes
 from boto3.dynamodb.types import TypeSerializer
+
+
+@pytest.mark.parametrize(
+    ("handler", "operation", "name", "result", "counts", "level"),
+    [
+        ("worker_handler", "batch", "document_worker_batch",
+         {"batchItemFailures": [{"itemIdentifier": "private-message-id"}]},
+         {"records": 1, "failed_records": 1}, "WARNING"),
+        ("dispatch_handler", "dispatch", "document_dispatch_batch",
+         {"batchItemFailures": []}, {"records": 1, "failed_records": 0}, "INFO"),
+        ("maintenance_handler", "recover", "document_recovery_run",
+         {"recovered": 2}, {"recovered": 2}, "INFO"),
+    ],
+)
+def test_pipeline_logs_only_correlation_and_counts(monkeypatch, caplog, handler, operation, name, result, counts, level):
+    monkeypatch.setattr(app, "_service", lambda: None)
+    monkeypatch.setattr(pipeline, operation, lambda service, event: result)
+    event = {"Records": [{"body": "private-document-payload"}]}
+    context = SimpleNamespace(aws_request_id="fixture-invocation-id")
+    with caplog.at_level("INFO"):
+        assert getattr(app, handler)(event, context) == result
+    entry, = caplog.records
+    assert entry.levelname == level
+    summary = json.loads(entry.getMessage())
+    assert summary.pop("duration_ms") >= 0
+    assert summary == {"event": name, "request_id": context.aws_request_id, **counts}
+    assert "private-document-payload" not in caplog.text
+    assert "private-message-id" not in caplog.text
 
 
 def event(path, method="GET", user="alice", body=None):
     context = {"http": {"method": method, "path": path}, "requestId": "request-1"}
     if user is not None:
-        context["authorizer"] = {"jwt": {"claims": {"sub": user}}}
+        context["authorizer"] = {"jwt": {"claims": {"sub": user, "token_use": "id"}}}
     parts = path.split("/")
     params = {"doc_id": parts[2]} if len(parts) == 4 else {}
     return {"requestContext": context, "pathParameters": params, "body": body}
@@ -35,6 +64,11 @@ def services(monkeypatch):
         monkeypatch.setattr(app, "document_table", table)
         policy_table = db.create_table(TableName="TestPolicies", KeySchema=[{"AttributeName": "policy_id", "KeyType": "HASH"}], AttributeDefinitions=[{"AttributeName": "policy_id", "AttributeType": "S"}], BillingMode="PAY_PER_REQUEST")
         monkeypatch.setattr(app, "table", policy_table)
+        versions = db.create_table(TableName="TestPolicyVersions",
+                                   KeySchema=[{"AttributeName": "policy_id", "KeyType": "HASH"}, {"AttributeName": "version_id", "KeyType": "RANGE"}],
+                                   AttributeDefinitions=[{"AttributeName": field, "AttributeType": "S"} for field in ("policy_id", "version_id")],
+                                   BillingMode="PAY_PER_REQUEST")
+        monkeypatch.setenv("POLICY_VERSIONS_TABLE_NAME", versions.name)
         for env_name, name, pk, sk in [("USAGE_TABLE_NAME","TestUsage","pk",None),("HISTORY_TABLE_NAME","TestHistory","owner_id","conversation_id"),("AUDIT_TABLE_NAME","TestAudit","scope","event_id")]:
             attributes=[{"AttributeName":pk,"AttributeType":"S"}]
             keys=[{"AttributeName":pk,"KeyType":"HASH"}]
@@ -99,6 +133,26 @@ def test_other_user_cannot_access_or_submit_document(services, action):
     assert result[0] == 404
     item = services[0].get_item(Key={"doc_id": data["doc_id"]})["Item"]
     assert item["owner_id"] == "alice" and item["status"] == "awaiting_upload"
+
+
+def test_only_owner_can_rename_and_queue_document_deletion(services):
+    data = session(services)
+    path = f"/documents/{data['doc_id']}"
+    status_path = f"{path}/status"
+    status, original = call(status_path)
+    assert status == 200
+
+    title = json.dumps({"title": "Updated document"})
+    assert call(path, "PATCH", user="bob", body=title)[0] == 404
+    assert call(path, "DELETE", user="bob")[0] == 404
+    assert call(status_path) == (200, original)
+
+    assert call(path, "PATCH", body=title)[0] == 200
+    assert call(status_path)[1]["title"] == "Updated document"
+    status, deletion = call(path, "DELETE")
+    assert status == 200
+    assert deletion["status"] == "deleting"
+    assert call(status_path)[1]["status"] == "deleting"
 
 
 @pytest.mark.parametrize("path,method", [("/documents/upload-session", "POST"), ("/documents/submit", "POST"), ("/documents/doc-1/status", "GET"), ("/documents/doc-1/download", "GET")])

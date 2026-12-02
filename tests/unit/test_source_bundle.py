@@ -21,7 +21,10 @@ def test_archive_is_deterministic_and_excludes_local_auth_builds(source):
     ignored = ['session.json', 'upload_url.txt', 'downloaded.pdf', '.aws/credentials',
                'frontend/config.json', 'frontend/node_modules/package/index.js',
                'frontend/dist/index.html', 'docs/.env.production',
-               'scripts/__pycache__/module.pyc', '.aws-sam/build/template.yaml']
+               'scripts/__pycache__/module.pyc', '.aws-sam/build/template.yaml',
+               'docs/examples/.AWS-SAM/result.json', 'scripts/.sam-cache/generated.py',
+               'docs/fixtures/.tmp_sam2/example.txt', 'docs/private/SESSION.JSON',
+               'frontend/settings/config.json', 'docs/fixtures/document_url.txt']
     for name in ignored:
         path = source / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -36,8 +39,17 @@ def test_archive_is_deterministic_and_excludes_local_auth_builds(source):
     extracted = source.parent / 'fresh'
     assert bundle.verify(first, extracted)['checksums_verified'] is True
     assert (extracted / 'policy_assistant/app.py').read_text() == 'fixture\n'
+    assert bundle.verify(first, compare_to=source)['source_snapshot_matched'] is True
     with pytest.raises(FileExistsError):
         bundle.verify(first, extracted)
+
+
+def test_archive_is_compared_with_real_source_even_when_archive_is_self_consistent(source):
+    archive = source / '.deployment/snapshot.zip'
+    bundle.create(source, archive)
+    (source / 'policy_assistant/app.py').write_text('new source', encoding='utf-8')
+    with pytest.raises(ValueError, match='differs'):
+        bundle.verify(archive, compare_to=source)
 
 
 def test_no_overwrite_or_source_directory_output(source):

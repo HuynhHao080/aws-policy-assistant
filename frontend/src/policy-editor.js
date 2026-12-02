@@ -1,5 +1,5 @@
 // The editor keeps a saved revision separate from local, unsaved changes.
-export const policyStates = {published:'Đã công bố',draft:'Chưa công bố',archived:'Đã ngừng công bố',unpublished:'Chưa công bố'};
+export const policyStates = {published:'Đã công bố',draft:'Chưa công bố',archived:'Đã ngừng công bố',superseded:'Đã có bản thay thế',deleted:'Đã thu hồi',unpublished:'Chưa công bố'};
 export const validityStates = {active:'Đang có hiệu lực',upcoming:'Chưa tới ngày hiệu lực',expired:'Đã hết hiệu lực',invalid:'Cần kiểm tra ngày',unpublished:'Chưa công bố'};
 export function validityBounds(raw) {
   const result={};
@@ -58,7 +58,7 @@ export class PolicyEditor {
   transition(action) {
     if(!this.record)throw new Error('Mở và lưu chính sách trước khi thao tác.');
     if(this.dirty)throw new Error('Có thay đổi chưa lưu. Lưu bản nháp trước khi tiếp tục.');
-    if(!['publish','archive','discard_draft','restore_previous'].includes(action))throw new Error('Thao tác không hợp lệ.');
+    if(!['submit_review','approve','reject_review','publish','archive','discard_draft','restore_previous'].includes(action))throw new Error('Thao tác không hợp lệ.');
     return this.call(this.record.policy_id,{method:'PATCH',body:{action,expected_revision:this.record.revision}});
   }
 }

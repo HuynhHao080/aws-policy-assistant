@@ -116,8 +116,9 @@ def test_quality_routes_explicitly_use_gateway_jwt():
         return loader.construct_mapping(node)
     Loader.add_multi_constructor("!",tag)
     template=yaml.load((Path(__file__).resolve().parents[2]/"template.yaml").read_text(encoding="utf-8"),Loader=Loader)
-    events=template["Resources"]["PolicyAssistantFunction"]["Properties"]["Events"]
-    for name in ["AnswerFeedback","AdminQuality"]:assert events[name]["Properties"]["Auth"]["Authorizer"]=="PolicyAssistantAuthorizer"
+    paths = template["Resources"]["PolicyAssistantApi"]["Properties"]["DefinitionBody"]["paths"]
+    assert paths["/conversations/{conversation_id}/feedback"]["patch"]["security"] == [{"PolicyAssistantAuthorizer": []}]
+    assert paths["/admin/quality"]["get"]["security"] == [{"PolicyAssistantAuthorizer": []}]
 
 
 def test_transient_metric_contention_reuses_idempotency_token_without_duplicate_answer(services,monkeypatch):
