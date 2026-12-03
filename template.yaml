@@ -510,6 +510,15 @@ Resources:
                 httpMethod: POST
                 payloadFormatVersion: '2.0'
                 uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+          /documents/submit-versioned:
+            post:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
           /documents/{doc_id}/status:
             get:
               security: [{PolicyAssistantAuthorizer: []}]

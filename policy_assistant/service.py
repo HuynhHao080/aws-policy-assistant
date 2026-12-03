@@ -202,22 +202,32 @@ class Service:
         keep_separate = data.get("keep_separate", False)
         if not isinstance(keep_separate, bool):
             raise Problem(400, "keep_separate must be a boolean")
+        require_version = data.get("require_version", False)
+        if not isinstance(require_version, bool):
+            raise Problem(400, "require_version must be a boolean")
         self.quota(owner, "upload")
         doc_id = "doc-" + uuid4().hex
         key = f"quarantine/{doc_id}/document"
         post = self.client("s3").generate_presigned_post(Bucket=self.bucket, Key=key, Fields={"Content-Type": "application/pdf"}, Conditions=[["content-length-range", 1, MAX_BYTES], {"Content-Type": "application/pdf"}], ExpiresIn=300)
         stamp = now()
-        persist_session(self, {"doc_id": doc_id, "owner_id": owner, "filename": filename, "title": filename[:-4],
-                               "s3_key": key, "status": "awaiting_upload", "created_at": stamp, "updated_at": stamp,
-                               "keep_separate": keep_separate})
-        return {"doc_id": doc_id, "s3_key": key, "upload_url": post["url"], "upload_fields": post["fields"], "upload_method": "POST", "expires_in": 300}
+        session = {"doc_id": doc_id, "owner_id": owner, "filename": filename, "title": filename[:-4],
+                   "s3_key": key, "status": "awaiting_upload", "created_at": stamp, "updated_at": stamp,
+                   "keep_separate": keep_separate}
+        result = {"doc_id": doc_id, "s3_key": key, "upload_url": post["url"], "upload_fields": post["fields"],
+                  "upload_method": "POST", "expires_in": 300}
+        if require_version:
+            strict = {"require_version": True, "submit_expires_at": int(time.time()) + 15 * 60}
+            session.update(strict)
+            result.update(strict)
+        persist_session(self, session)
+        return result
 
-    def submit(self, owner, data):
+    def submit(self, owner, data, *, versioned=False):
         try:
             from .ingestion import submit
         except ImportError:
             from ingestion import submit
-        return submit(self, owner, data)
+        return submit(self, owner, data, versioned=versioned)
 
     def read_extraction(self, doc):
         """Read a bounded extraction from the server-selected object version."""
@@ -285,8 +295,8 @@ class Service:
             return self.list_docs(owner, params)
         if path == "/documents/upload-session" and method == "POST":
             return self.upload(owner, data)
-        if path == "/documents/submit" and method == "POST":
-            return self.submit(owner, data)
+        if method == "POST" and path in ("/documents/submit", "/documents/submit-versioned"):
+            return self.submit(owner, data, versioned=path == "/documents/submit-versioned")
         match = re.fullmatch(r"/documents/(doc-[a-f0-9]{32})(?:/(status|download|text))?", path)
         if not match:
             raise Problem(404, "Invalid document endpoint")

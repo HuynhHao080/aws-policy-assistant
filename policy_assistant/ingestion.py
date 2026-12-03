@@ -1,5 +1,6 @@
 """Submit an owned, versioned PDF and coordinate content reuse in DynamoDB."""
 import hashlib
+import re
 import time
 from uuid import uuid4
 
@@ -18,6 +19,8 @@ RECEIPT = "pdf_duplicate"
 CLAIM = "pdf_ingestion"
 REUSABLE = ("pending", "processing", "ocr_pending", "processed")
 MAX_COMMIT_ATTEMPTS = 4
+VERSION_UNAVAILABLE = "The uploaded version is unavailable; upload the file again"
+EXACT_VERSION_ERRORS = {"403", "404", "405", "AccessDenied", "MethodNotAllowed", "NotFound", "NoSuchKey", "NoSuchVersion"}
 encode = TypeSerializer().serialize
 
 
@@ -29,37 +32,69 @@ def read(service, doc_id):
     return service.docs.get_item(Key={"doc_id": doc_id}, ConsistentRead=True).get("Item", {})
 
 
-def pdf_fingerprint(service, key):
-    s3 = service.client("s3")
+def expected_fingerprint(data):
+    version = data.get("expected_version_id")
     try:
-        head = s3.head_object(Bucket=service.bucket, Key=key)
+        valid_version = isinstance(version, str) and version not in ("", "null") and len(version.encode("utf-8")) <= 1024
+    except UnicodeError:
+        valid_version = False
+    if not valid_version:
+        raise Problem(400, "expected_version_id must be a non-null S3 version ID")
+    digest = data.get("expected_sha256")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+        raise Problem(400, "expected_sha256 must be a 64-character hexadecimal SHA-256")
+    return version, digest.lower()
+
+
+def pdf_fingerprint(service, key, expected_version=None):
+    s3 = service.client("s3")
+    target = {"Bucket": service.bucket, "Key": key}
+    if expected_version is not None:
+        target["VersionId"] = expected_version
+    try:
+        head = s3.head_object(**target)
     except ClientError as exc:
-        if exc.response["Error"]["Code"] in {"404", "403", "NoSuchKey", "NotFound", "AccessDenied"}:
+        code = exc.response["Error"]["Code"]
+        if expected_version is not None and code in EXACT_VERSION_ERRORS:
+            raise Problem(409, VERSION_UNAVAILABLE) from None
+        if code in {"404", "403", "NoSuchKey", "NotFound", "AccessDenied"}:
             raise Problem(409, "Upload the file before submitting") from None
         raise
-    size, version = head["ContentLength"], head.get("VersionId")
+    version = head.get("VersionId")
+    if expected_version is not None and (head.get("DeleteMarker") or version != expected_version):
+        raise Problem(409, VERSION_UNAVAILABLE)
+    size = head["ContentLength"]
     if head.get("ContentType") != "application/pdf" or not 0 < size <= MAX_BYTES:
         raise Problem(400, "Upload must be a non-empty PDF of at most 10 MiB")
     if not version or version == "null":
         raise Problem(503, "Document bucket versioning must be enabled")
     try:
-        obj = s3.get_object(Bucket=service.bucket, Key=key, VersionId=version)
+        obj = s3.get_object(**(target | {"VersionId": version}))
     except ClientError as exc:
-        if exc.response["Error"]["Code"] in {"404", "NoSuchVersion", "NoSuchKey"}:
-            raise Problem(409, "The uploaded version is unavailable; upload the file again") from None
+        code = exc.response["Error"]["Code"]
+        if code in {"404", "NoSuchVersion", "NoSuchKey"} or (
+                expected_version is not None and code in EXACT_VERSION_ERRORS):
+            raise Problem(409, VERSION_UNAVAILABLE) from None
         raise
     digest, length = hashlib.sha256(), 0
+    signature = b""
     stream = obj["Body"]
     try:
-        while chunk := stream.read(65536):
+        if expected_version is not None and (obj.get("DeleteMarker") or obj.get("VersionId") != expected_version):
+            raise Problem(409, VERSION_UNAVAILABLE)
+        while chunk := stream.read(min(65536, size - length + 1)):
             length += len(chunk)
             if length > size:
                 raise Problem(409, "The uploaded version could not be verified")
             digest.update(chunk)
+            if expected_version is not None and len(signature) < 5:
+                signature += chunk[:5 - len(signature)]
     finally:
         stream.close()
     if length != size:
         raise Problem(409, "The uploaded version could not be verified")
+    if expected_version is not None and signature != b"%PDF-":
+        raise Problem(400, "The uploaded version is not a PDF")
     return version, size, digest.hexdigest()
 
 
@@ -103,10 +138,14 @@ def schedule(service, doc, fields, claim_key, claim):
     aliases = {f"#f{i}": name for i, name in enumerate(changes)}
     values = {f":v{i}": encode(value) for i, value in enumerate(changes.values())}
     assignments = [f"{alias}={value}" for alias, value in zip(aliases, values)]
+    condition = "owner_id=:owner AND #state=:awaiting AND s3_key=:key"
+    if doc.get("require_version") is True:
+        condition += " AND require_version=:strict AND submit_expires_at>:clock"
+        values.update({":strict": encode(True), ":clock": encode(int(time.time()))})
     operations.append({"Update": {
         "TableName": table, "Key": item_key(doc_id),
         "UpdateExpression": "SET " + ", ".join(assignments) + (" REMOVE filename, title, created_at" if reuse else ""),
-        "ConditionExpression": "owner_id=:owner AND #state=:awaiting AND s3_key=:key",
+        "ConditionExpression": condition,
         "ExpressionAttributeNames": {"#state": "status", **aliases},
         "ExpressionAttributeValues": {":owner": encode(owner), ":awaiting": encode("awaiting_upload"),
                                       ":key": encode(doc["s3_key"]), **values},
@@ -114,7 +153,10 @@ def schedule(service, doc, fields, claim_key, claim):
     service.client("dynamodb").transact_write_items(TransactItems=operations, ClientRequestToken=uuid4().hex)
     if reuse:
         return {"doc_id": target_id, "status": target["status"], "deduplicated": True}
-    return {"doc_id": doc_id, "status": "pending"}
+    result = {"doc_id": doc_id, "status": "pending"}
+    if doc.get("require_version") is True:
+        result["s3_version"] = fields["s3_version"]
+    return result
 
 
 def recoverable_conflict(exc):
@@ -166,22 +208,28 @@ def release_claim(service, doc):
             raise
 
 
-def existing_submission(service, doc, owner):
+def existing_submission(service, doc, owner, expected=None):
     if doc.get("record_type") == RECEIPT:
         target = read(service, doc["duplicate_of"])
         if target.get("owner_id") != owner or target.get("record_type") or target.get("status") not in (*REUSABLE, "failed"):
             raise Problem(409, "The original document is no longer available; start a new upload")
         return {"doc_id": target["doc_id"], "status": target["status"], "deduplicated": True}
     if doc["status"] in (*REUSABLE, "failed"):
-        return {"doc_id": doc["doc_id"], "status": doc["status"]}
+        result = {"doc_id": doc["doc_id"], "status": doc["status"]}
+        if expected is not None:
+            if (doc.get("s3_version"), doc.get("content_sha256")) != expected:
+                raise Problem(409, "A different version or SHA-256 was already submitted")
+            result["s3_version"] = expected[0]
+        return result
     if doc["status"] != "awaiting_upload":
         raise Problem(409, "Create a new upload session for this document")
     return None
 
 
-def submit(service, owner, data):
+def submit(service, owner, data, *, versioned=False):
     doc_id = text(data.get("doc_id"), "doc_id", 100)
     key = text(data.get("s3_key"), "s3_key", 250)
+    expected = expected_fingerprint(data) if versioned else None
     fingerprint = None
     for attempt in range(MAX_COMMIT_ATTEMPTS + 1):
         doc = read(service, doc_id)
@@ -189,18 +237,24 @@ def submit(service, owner, data):
             raise Problem(404, "Document not found")
         if key != doc.get("s3_key"):
             raise Problem(400, "s3_key must match the upload session")
-        previous = existing_submission(service, doc, owner)
+        if versioned != (doc.get("require_version") is True):
+            raise Problem(409, "Use the submit endpoint selected by the upload session")
+        previous = existing_submission(service, doc, owner, expected)
         if previous:
             return previous
+        if versioned and doc.get("submit_expires_at", 0) <= int(time.time()):
+            raise Problem(409, "The version-bound upload session has expired")
         if key != f"quarantine/{doc_id}/document":
             raise Problem(409, "Create a new upload session for this document")
         if attempt == MAX_COMMIT_ATTEMPTS:
             break
         if fingerprint is None:
-            fingerprint = pdf_fingerprint(service, key)
+            fingerprint = pdf_fingerprint(service, key, expected[0]) if versioned else pdf_fingerprint(service, key)
         version, size, digest = fingerprint
+        if versioned and digest != expected[1]:
+            raise Problem(409, "The uploaded version does not match expected_sha256")
         marker = None
-        if not doc.get("keep_separate"):
+        if not (versioned or doc.get("keep_separate")):
             marker = "pdf-dedup#" + hashlib.sha256((owner + "\0" + digest).encode()).hexdigest()
         stamp = now()
         fields = {"status": "pending", "updated_at": stamp, "submitted_at": stamp, "s3_version": version,

@@ -156,7 +156,7 @@ ROUTES = tuple((method, re.compile(path), rule) for method, path, rule in (
     ("GET", r"/documents", Rule(("documents.read_own",))),
     ("GET", DOCUMENT + r"/(?:status|download|text)", Rule(("documents.read_own",))),
     ("POST", r"/documents/upload-session", Rule(("documents.upload_own",))),
-    ("POST", r"/documents/submit", Rule(("documents.submit_own",))),
+    ("POST", r"/documents/submit(?:-versioned)?", Rule(("documents.submit_own",))),
     ("PATCH", DOCUMENT, Rule(("documents.edit_own",))),
     ("DELETE", DOCUMENT, Rule(("documents.delete_own",))),
     ("GET", r"/conversations", Rule(("history.read_own",))),
