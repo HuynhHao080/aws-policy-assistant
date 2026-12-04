@@ -1,0 +1,34 @@
+{
+  "offline": {
+    "recall@5": 0.85,
+    "mrr@5": 0.75,
+    "backend_success": 1,
+    "context_safe": 1,
+    "no_hit_ok": 1,
+    "citation_validity": 1,
+    "citation_precision": 1,
+    "citation_coverage": 0.85,
+    "policy_version_accuracy": 1,
+    "scripted_claim_support": 0.85,
+    "temporal_pass_rate": 1,
+    "authorization_pass_rate": 1,
+    "citation_regressions_pass_rate": 1
+  },
+  "retrieval": {
+    "recall@5": 0.85,
+    "mrr@5": 0.75,
+    "backend_success": 1,
+    "context_safe": 1,
+    "no_hit_ok": 1
+  },
+  "citations": {
+    "backend_success": 1,
+    "context_safe": 1,
+    "citation_validity": 1,
+    "citation_precision": 1,
+    "citation_coverage": 0.85,
+    "policy_version_accuracy": 1,
+    "scripted_claim_support": 0.85,
+    "citation_regressions_pass_rate": 1
+  }
+}

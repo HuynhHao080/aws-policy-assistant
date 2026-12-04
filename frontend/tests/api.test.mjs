@@ -27,10 +27,25 @@ test('PDF constraints are enforced before obtaining an upload session',()=>{
   validatePdf({name:'valid.PDF',size:10*1024*1024});
 });
 test('presigned multipart upload has no Cognito token and uses server-provided key',async()=>{
-  const calls=[];let s3;const api=async(path,options)=>{calls.push({path,options});return path.includes('upload-session')?{doc_id:'doc-1',s3_key:'uploads/doc-1/document',upload_url:'https://bucket.s3.amazonaws.com',upload_fields:{key:'uploads/doc-1/document',policy:'signed-policy','Content-Type':'application/pdf'}}:{status:'pending'};};
+  const calls=[];let s3;const api=async(path,options)=>{calls.push({path,options});return path.includes('upload-session')?{doc_id:'doc-1',s3_key:'uploads/doc-1/document',upload_url:'https://bucket.s3.amazonaws.com',upload_fields:{key:'uploads/doc-1/document',policy:'signed-policy','Content-Type':'application/pdf'}}:{doc_id:'doc-1',status:'pending'};};
   const file=new File(['%PDF-1.4'],'test.pdf',{type:'application/pdf'});
   const id=await uploadPdf(api,file,async(url,options)=>{s3={url,options};return{ok:true,status:204};});
   assert.equal(id,'doc-1');assert.equal(s3.options.method,'POST');assert.equal(s3.options.headers,undefined);assert.equal(s3.options.body.get('policy'),'signed-policy');assert.equal(s3.options.body.get('file').name,'test.pdf');assert.equal(calls[1].options.body.s3_key,'uploads/doc-1/document');
+});
+test('upload follows the server-selected document and sends explicit separate-copy intent',async()=>{
+  for(const keepSeparate of [false,true]){
+    const expectedId=keepSeparate?'temp':'existing';
+    const api=async(path,{body})=>{
+      if(path.endsWith('upload-session')){
+        assert.deepEqual(body,keepSeparate?{filename:'a.pdf',keep_separate:true}:{filename:'a.pdf'});
+        return {doc_id:'temp',s3_key:'quarantine/temp/document',upload_url:'https://bucket.s3.amazonaws.com',upload_fields:{}};
+      }
+      assert.equal(body.doc_id,'temp');
+      return {doc_id:expectedId,status:'pending'};
+    };
+    const id=await uploadPdf(api,new File(['%PDF-1.4'],'a.pdf'),async()=>({ok:true}),{keepSeparate});
+    assert.equal(id,expectedId);
+  }
 });
 test('S3 failure never submits or reports upload success',async()=>{
   const calls=[];const api=async(path)=>{calls.push(path);return{doc_id:'doc-1',s3_key:'uploads/doc-1/document',upload_url:'https://bucket.s3.amazonaws.com',upload_fields:{key:'uploads/doc-1/document'}};};

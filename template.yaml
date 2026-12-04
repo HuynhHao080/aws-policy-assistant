@@ -12,6 +12,9 @@ Globals:
     Environment:
       Variables:
         POLICIES_TABLE_NAME: !Ref 'PoliciesTable'
+        POLICY_VERSIONS_TABLE_NAME: !Ref 'PolicyVersionsTable'
+        CONFLICT_AI_ENABLED: !Ref 'EnableConflictClassification'
+        ANALYSIS_AI_ENABLED: !Ref 'EnableAnalysisClassification'
         DOCUMENTS_BUCKET_NAME: !Ref 'PolicyAssistantDocumentsBucket'
         DOCUMENT_QUEUE_URL: !Ref 'PolicyAssistantDocumentQueue'
         DOCUMENT_METADATA_TABLE_NAME: !Ref 'DocumentMetadata'
@@ -21,13 +24,24 @@ Globals:
         SUPPORT_TABLE_NAME: !Ref 'SupportTable'
         TICKETS_PER_MONTH: '200'
         BEDROCK_MODEL_ID: !Ref 'BedrockModelId'
+        BEDROCK_INFERENCE_ENABLED: !Ref 'EnableBedrockInference'
+        TEXTRACT_OCR_ENABLED: !Ref 'EnableTextractOcr'
+        ANALYSIS_PER_MONTH: !Ref 'MonthlyAnalysisLimit'
         QUESTIONS_PER_MONTH: !Ref 'MonthlyQuestionLimit'
         UPLOADS_PER_MONTH: !Ref 'MonthlyUploadLimit'
         QUESTIONS_PER_USER_DAY: '20'
         UPLOADS_PER_USER_DAY: '5'
         USER_POOL_ID: !Ref 'PolicyAssistantUserPool'
+        COMPLIANCE_OPERATIONS_POLICY: !Ref 'ComplianceOperationsPolicy'
         REQUIRE_PUBLISHED_POLICIES: 'true'
     MemorySize: 256
+Conditions:
+  BedrockInferenceOn:
+    Fn::Equals: [!Ref EnableBedrockInference, 'true']
+  PilotPublicSignupOff:
+    Fn::Equals: [!Ref AllowPublicSignup, 'false']
+  LegacyPhysicalTableNames:
+    Fn::Equals: [!Ref UseLegacyTableNames, 'true']
 Resources:
   PolicyAssistantDocumentsBucket:
     Type: AWS::S3::Bucket
@@ -103,6 +117,13 @@ Resources:
           - dynamodb:UpdateItem
           Resource: !GetAtt 'DocumentMetadata.Arn'
         - Effect: Allow
+          Action: dynamodb:DeleteItem
+          Resource: !GetAtt 'DocumentMetadata.Arn'
+          Condition:
+            ForAllValues:StringLike:
+              dynamodb:LeadingKeys:
+              - 'pdf-dedup#*'
+        - Effect: Allow
           Action:
           - s3:GetObject
           - s3:GetObjectVersion
@@ -171,7 +192,8 @@ Resources:
   DocumentMetadata:
     Type: AWS::DynamoDB::Table
     Properties:
-      TableName: PolicyAssistantDocumentMetadata
+      TableName:
+        Fn::If: [LegacyPhysicalTableNames, PolicyAssistantDocumentMetadata, !Ref AWS::NoValue]
       BillingMode: PAY_PER_REQUEST
       AttributeDefinitions:
       - AttributeName: doc_id
@@ -221,7 +243,8 @@ Resources:
   PoliciesTable:
     Type: AWS::DynamoDB::Table
     Properties:
-      TableName: PolicyAssistantPolicies
+      TableName:
+        Fn::If: [LegacyPhysicalTableNames, PolicyAssistantPolicies, !Ref AWS::NoValue]
       BillingMode: PAY_PER_REQUEST
       AttributeDefinitions:
       - AttributeName: policy_id
@@ -233,6 +256,24 @@ Resources:
         PointInTimeRecoveryEnabled: true
     DeletionPolicy: Retain
     UpdateReplacePolicy: Retain
+  PolicyVersionsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+      - AttributeName: policy_id
+        AttributeType: S
+      - AttributeName: version_id
+        AttributeType: S
+      KeySchema:
+      - AttributeName: policy_id
+        KeyType: HASH
+      - AttributeName: version_id
+        KeyType: RANGE
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
   PolicyAssistantUserPool:
     Type: AWS::Cognito::UserPool
     Properties:
@@ -245,7 +286,8 @@ Resources:
       UserPoolTier: LITE
       DeletionProtection: ACTIVE
       AdminCreateUserConfig:
-        AllowAdminCreateUserOnly: false
+        AllowAdminCreateUserOnly:
+          Fn::If: [PilotPublicSignupOff, true, false]
       UserAttributeUpdateSettings:
         AttributesRequireVerificationBeforeUpdate:
         - email
@@ -297,6 +339,9 @@ Resources:
     Properties:
       CodeUri: policy_assistant/
       Handler: app.lambda_handler
+      Environment:
+        Variables:
+          PUBLIC_LEGACY_ADMIN_ACCESS: !Ref PublicLegacyAdminAccess
       Policies:
       - Version: '2012-10-17'
         Statement:
@@ -306,7 +351,15 @@ Resources:
           - dynamodb:Scan
           - dynamodb:PutItem
           - dynamodb:DeleteItem
+          - dynamodb:ConditionCheckItem
           Resource: !GetAtt 'PoliciesTable.Arn'
+        - Effect: Allow
+          Action:
+          - dynamodb:GetItem
+          - dynamodb:PutItem
+          - dynamodb:Query
+          - dynamodb:ConditionCheckItem
+          Resource: !GetAtt 'PolicyVersionsTable.Arn'
         - Effect: Allow
           Action:
           - dynamodb:GetItem
@@ -317,11 +370,29 @@ Resources:
           - !GetAtt 'DocumentMetadata.Arn'
           - !Sub '${DocumentMetadata.Arn}/index/OwnerCreatedAt'
         - Effect: Allow
+          Action: dynamodb:Query
+          Resource: !Sub '${DocumentMetadata.Arn}/index/StatusUpdatedAt'
+        - Effect: Allow
+          Action: dynamodb:ConditionCheckItem
+          Resource: !GetAtt 'DocumentMetadata.Arn'
+        - Effect: Allow
           Action:
           - dynamodb:GetItem
           - dynamodb:UpdateItem
           - dynamodb:PutItem
+          - dynamodb:BatchGetItem
           Resource: !GetAtt 'UsageTable.Arn'
+        - Effect: Allow
+          Action: dynamodb:Query
+          Resource: !Sub '${UsageTable.Arn}/index/AnalysisByOwner'
+        - Effect: Allow
+          Action: dynamodb:Query
+          Resource: !Sub '${UsageTable.Arn}/index/ComplianceCaseQueue'
+        - Effect: Allow
+          Action:
+          - cognito-idp:AdminGetUser
+          - cognito-idp:AdminListGroupsForUser
+          Resource: !GetAtt 'PolicyAssistantUserPool.Arn'
         - Effect: Allow
           Action:
           - dynamodb:PutItem
@@ -353,313 +424,611 @@ Resources:
           Resource: !Sub 'arn:${AWS::Partition}:s3:::${PolicyAssistantDocumentsBucket}/*'
         - Effect: Allow
           Action:
-          - bedrock:InvokeModel
-          Resource:
-          - !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${BedrockModelId}'
-          - !Sub 'arn:${AWS::Partition}:bedrock:::foundation-model/anthropic.claude-haiku-5-5'
-          - !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/anthropic.claude-haiku-5-5'
-        - Effect: Allow
-          Action:
           - s3:PutObject
           Resource: !Sub '${PolicyAssistantDocumentsBucket.Arn}/quarantine/*'
-      Events:
-        GetPolicyById:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref 'PolicyAssistantApi'
-            Path: /policies/{policy_id}
-            Method: get
-            Auth:
-              Authorizer: PolicyAssistantAuthorizer
-        SearchPolicies:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref 'PolicyAssistantApi'
-            Path: /policies
-            Method: get
-            Auth:
-              Authorizer: PolicyAssistantAuthorizer
-        HealthCheck:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref 'PolicyAssistantApi'
-            Path: /health
-            Method: get
-        UploadSession:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref 'PolicyAssistantApi'
-            Path: /documents/upload-session
-            Method: post
-            Auth:
-              Authorizer: PolicyAssistantAuthorizer
-        SubmitDocument:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref 'PolicyAssistantApi'
-            Path: /documents/submit
-            Method: post
-            Auth:
-              Authorizer: PolicyAssistantAuthorizer
-        DocumentStatus:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref 'PolicyAssistantApi'
-            Path: /documents/{doc_id}/status
-            Method: get
-            Auth:
-              Authorizer: PolicyAssistantAuthorizer
-        DocumentDownload:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref 'PolicyAssistantApi'
-            Path: /documents/{doc_id}/download
-            Method: get
-            Auth:
-              Authorizer: PolicyAssistantAuthorizer
-        DocumentText:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref 'PolicyAssistantApi'
-            Path: /documents/{doc_id}/text
-            Method: get
-            Auth:
-              Authorizer: PolicyAssistantAuthorizer
-        DocumentsList:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref 'PolicyAssistantApi'
-            Path: /documents
-            Method: get
-            Auth:
-              Authorizer: PolicyAssistantAuthorizer
-        DocumentRename:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref 'PolicyAssistantApi'
-            Path: /documents/{doc_id}
-            Method: patch
-            Auth:
-              Authorizer: PolicyAssistantAuthorizer
-        DocumentDelete:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref 'PolicyAssistantApi'
-            Path: /documents/{doc_id}
-            Method: delete
-            Auth:
-              Authorizer: PolicyAssistantAuthorizer
-        Ask:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref 'PolicyAssistantApi'
-            Path: /ask
-            Method: post
-            Auth:
-              Authorizer: PolicyAssistantAuthorizer
-        ShopProfile:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref PolicyAssistantApi
-            Path: /shop
-            Method: GET
-            Auth:
-              Authorizer: PolicyAssistantAuthorizer
-        AdminShopProfile:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref PolicyAssistantApi
-            Path: /admin/shop
-            Method: GET
-            Auth:
-              Authorizer: PolicyAssistantAuthorizer
-        AdminEditShopProfile:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref PolicyAssistantApi
-            Path: /admin/shop
-            Method: PATCH
-            Auth:
-              Authorizer: PolicyAssistantAuthorizer
-        Me:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref 'PolicyAssistantApi'
-            Path: /me
-            Method: get
-            Auth:
-              Authorizer: PolicyAssistantAuthorizer
-        History:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref 'PolicyAssistantApi'
-            Path: /conversations
-            Method: get
-            Auth:
-              Authorizer: PolicyAssistantAuthorizer
-        AnswerFeedback:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref PolicyAssistantApi
-            Path: /conversations/{conversation_id}/feedback
-            Method: PATCH
-            Auth:
-              Authorizer: PolicyAssistantAuthorizer
-        AdminQuality:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref PolicyAssistantApi
-            Path: /admin/quality
-            Method: GET
-            Auth:
-              Authorizer: PolicyAssistantAuthorizer
-        HistoryDelete:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref 'PolicyAssistantApi'
-            Path: /conversations/{conversation_id}
-            Method: delete
-            Auth:
-              Authorizer: PolicyAssistantAuthorizer
-        ListTickets:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref 'PolicyAssistantApi'
-            Path: /tickets
-            Method: get
-            Auth:
-              Authorizer: PolicyAssistantAuthorizer
-        CreateTicket:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref 'PolicyAssistantApi'
-            Path: /tickets
-            Method: post
-            Auth:
-              Authorizer: PolicyAssistantAuthorizer
-        GetTicket:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref 'PolicyAssistantApi'
-            Path: /tickets/{ticket_id}
-            Method: get
-            Auth:
-              Authorizer: PolicyAssistantAuthorizer
-        ReplyTicket:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref 'PolicyAssistantApi'
-            Path: /tickets/{ticket_id}
-            Method: patch
-            Auth:
-              Authorizer: PolicyAssistantAuthorizer
-        DeleteTicket:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref 'PolicyAssistantApi'
-            Path: /tickets/{ticket_id}
-            Method: delete
-            Auth:
-              Authorizer: PolicyAssistantAuthorizer
-        AdminListTickets:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref 'PolicyAssistantApi'
-            Path: /admin/tickets
-            Method: get
-            Auth:
-              Authorizer: PolicyAssistantAuthorizer
-        AdminGetTicket:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref 'PolicyAssistantApi'
-            Path: /admin/tickets/{owner_id}/{ticket_id}
-            Method: get
-            Auth:
-              Authorizer: PolicyAssistantAuthorizer
-        AdminUpdateTicket:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref 'PolicyAssistantApi'
-            Path: /admin/tickets/{owner_id}/{ticket_id}
-            Method: patch
-            Auth:
-              Authorizer: PolicyAssistantAuthorizer
-        AdminOverview:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref 'PolicyAssistantApi'
-            Path: /admin/overview
-            Method: get
-            Auth:
-              Authorizer: PolicyAssistantAuthorizer
-        AdminAudit:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref 'PolicyAssistantApi'
-            Path: /admin/audit
-            Method: get
-            Auth:
-              Authorizer: PolicyAssistantAuthorizer
-        AdminListPolicies:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref 'PolicyAssistantApi'
-            Path: /admin/policies
-            Method: get
-            Auth:
-              Authorizer: PolicyAssistantAuthorizer
-        AdminGetPolicy:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref 'PolicyAssistantApi'
-            Path: /admin/policies/{policy_id}
-            Method: get
-            Auth:
-              Authorizer: PolicyAssistantAuthorizer
-        AdminEditPolicy:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref 'PolicyAssistantApi'
-            Path: /admin/policies/{policy_id}
-            Method: patch
-            Auth:
-              Authorizer: PolicyAssistantAuthorizer
-        AdminPutPolicy:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref 'PolicyAssistantApi'
-            Path: /admin/policies/{policy_id}
-            Method: put
-            Auth:
-              Authorizer: PolicyAssistantAuthorizer
-        AdminDeletePolicy:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref 'PolicyAssistantApi'
-            Path: /admin/policies/{policy_id}
-            Method: delete
-            Auth:
-              Authorizer: PolicyAssistantAuthorizer
-        AccountDelete:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref 'PolicyAssistantApi'
-            Path: /account/delete
-            Method: post
-            Auth:
-              Authorizer: PolicyAssistantAuthorizer
+      - Fn::If:
+        - BedrockInferenceOn
+        - Version: '2012-10-17'
+          Statement:
+          - Effect: Allow
+            Action: bedrock:InvokeModel
+            Resource: !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${BedrockModelId}'
+          - Effect: Allow
+            Action: bedrock:InvokeModel
+            Resource:
+            - !Sub 'arn:${AWS::Partition}:bedrock:::foundation-model/anthropic.claude-haiku-5-5'
+            - !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/anthropic.claude-haiku-5-5'
+            Condition:
+              ArnEquals:
+                bedrock:InferenceProfileArn: !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${BedrockModelId}'
+        - !Ref AWS::NoValue
       Timeout: 29
       ReservedConcurrentExecutions: 4
       MemorySize: 512
+  PolicyAssistantSharedApiPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref 'PolicyAssistantFunction'
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${PolicyAssistantApi}/Prod/*/*'
   PolicyAssistantApi:
     Type: AWS::Serverless::HttpApi
     Properties:
       StageName: Prod
+      # Import the operations here so SAM does not generate a Lambda permission per route.
+      DefinitionBody:
+        openapi: '3.0.1'
+        info:
+          title: !Ref 'AWS::StackName'
+          version: '1.0'
+        paths:
+          /policies/{policy_id}:
+            get:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+              parameters:
+              - {name: policy_id, in: path, required: true}
+          /policies:
+            get:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+          /health:
+            get:
+              security: [{NONE: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+          /documents/upload-session:
+            post:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+          /documents/submit:
+            post:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+          /documents/submit-versioned:
+            post:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+          /documents/{doc_id}/status:
+            get:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+              parameters:
+              - {name: doc_id, in: path, required: true}
+          /documents/{doc_id}/download:
+            get:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+              parameters:
+              - {name: doc_id, in: path, required: true}
+          /documents/{doc_id}/text:
+            get:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+              parameters:
+              - {name: doc_id, in: path, required: true}
+          /documents:
+            get:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+          /documents/{doc_id}:
+            patch:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+              parameters:
+              - {name: doc_id, in: path, required: true}
+            delete:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+              parameters:
+              - {name: doc_id, in: path, required: true}
+          /ask:
+            post:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+          /shop:
+            get:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+          /admin/shop:
+            get:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+            patch:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+          /me:
+            get:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+          /conversations:
+            get:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+          /conversations/{conversation_id}/feedback:
+            patch:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+              parameters:
+              - {name: conversation_id, in: path, required: true}
+          /admin/quality:
+            get:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+          /conversations/{conversation_id}:
+            delete:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+              parameters:
+              - {name: conversation_id, in: path, required: true}
+          /tickets:
+            get:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+            post:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+          /tickets/{ticket_id}:
+            get:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+              parameters:
+              - {name: ticket_id, in: path, required: true}
+            patch:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+              parameters:
+              - {name: ticket_id, in: path, required: true}
+            delete:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+              parameters:
+              - {name: ticket_id, in: path, required: true}
+          /admin/tickets:
+            get:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+          /admin/tickets/{owner_id}/{ticket_id}:
+            get:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+              parameters:
+              - {name: owner_id, in: path, required: true}
+              - {name: ticket_id, in: path, required: true}
+            patch:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+              parameters:
+              - {name: owner_id, in: path, required: true}
+              - {name: ticket_id, in: path, required: true}
+          /admin/overview:
+            get:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+          /admin/dashboard:
+            get:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+          /admin/audit:
+            get:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+          /admin/policies:
+            get:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+          /admin/policies/{policy_id}:
+            get:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+              parameters:
+              - {name: policy_id, in: path, required: true}
+            patch:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+              parameters:
+              - {name: policy_id, in: path, required: true}
+            put:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+              parameters:
+              - {name: policy_id, in: path, required: true}
+            delete:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+              parameters:
+              - {name: policy_id, in: path, required: true}
+          /admin/policies/{policy_id}/conflicts:
+            get:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+              parameters:
+              - {name: policy_id, in: path, required: true}
+            post:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+              parameters:
+              - {name: policy_id, in: path, required: true}
+            patch:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+              parameters:
+              - {name: policy_id, in: path, required: true}
+          /admin/analysis:
+            post:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+            get:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+          /admin/analysis/{execution_id}:
+            get:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+              parameters:
+              - {name: execution_id, in: path, required: true}
+          /admin/analysis/{execution_id}/report:
+            get:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+              parameters:
+              - {name: execution_id, in: path, required: true}
+          /admin/analysis/{execution_id}/advance:
+            post:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+              parameters:
+              - {name: execution_id, in: path, required: true}
+          /admin/analysis/{execution_id}/cancel:
+            post:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+              parameters:
+              - {name: execution_id, in: path, required: true}
+          /admin/compliance/cases:
+            get:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+            post:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+          /admin/compliance/cases/{case_id}:
+            get:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+              parameters:
+              - {name: case_id, in: path, required: true}
+            patch:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+              parameters:
+              - {name: case_id, in: path, required: true}
+          /admin/compliance/cases/{case_id}/audit:
+            get:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+              parameters:
+              - {name: case_id, in: path, required: true}
+          /admin/compliance/operations:
+            get:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+          /admin/compliance/cases/{case_id}/operations:
+            get:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+              parameters:
+              - {name: case_id, in: path, required: true}
+            patch:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+              parameters:
+              - {name: case_id, in: path, required: true}
+            post:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+              parameters:
+              - {name: case_id, in: path, required: true}
+          /admin/compliance/cases/{case_id}/operations/history:
+            get:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
+              parameters:
+              - {name: case_id, in: path, required: true}
+          /account/delete:
+            post:
+              security: [{PolicyAssistantAuthorizer: []}]
+              responses: {}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: '2.0'
+                uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PolicyAssistantFunction.Arn}/invocations'
       DefaultRouteSettings:
         ThrottlingRateLimit: 10
         ThrottlingBurstLimit: 5
       Auth:
+        DefaultAuthorizer: PolicyAssistantAuthorizer
         Authorizers:
           PolicyAssistantAuthorizer:
             IdentitySource: $request.header.Authorization
@@ -740,9 +1109,34 @@ Resources:
       AttributeDefinitions:
       - AttributeName: pk
         AttributeType: S
+      - AttributeName: analysis_owner
+        AttributeType: S
+      - AttributeName: analysis_order
+        AttributeType: S
+      - AttributeName: case_queue
+        AttributeType: S
+      - AttributeName: case_order
+        AttributeType: S
       KeySchema:
       - AttributeName: pk
         KeyType: HASH
+      GlobalSecondaryIndexes:
+      - IndexName: AnalysisByOwner
+        KeySchema:
+        - AttributeName: analysis_owner
+          KeyType: HASH
+        - AttributeName: analysis_order
+          KeyType: RANGE
+        Projection:
+          ProjectionType: KEYS_ONLY
+      - IndexName: ComplianceCaseQueue
+        KeySchema:
+        - AttributeName: case_queue
+          KeyType: HASH
+        - AttributeName: case_order
+          KeyType: RANGE
+        Projection:
+          ProjectionType: KEYS_ONLY
       PointInTimeRecoverySpecification:
         PointInTimeRecoveryEnabled: true
       TimeToLiveSpecification:
@@ -829,7 +1223,47 @@ Resources:
     Properties:
       GroupName: administrators
       UserPoolId: !Ref 'PolicyAssistantUserPool'
-      Description: Manages shared policies and operational usage. Does not grant access to customer PDFs.
+      Description: Legacy compatibility group for aggregate operational and quality metrics.
+  ViewerGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: viewers
+      UserPoolId: !Ref 'PolicyAssistantUserPool'
+  PolicyEditorGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: policy-editors
+      UserPoolId: !Ref 'PolicyAssistantUserPool'
+  SupportOperatorGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: support-operators
+      UserPoolId: !Ref 'PolicyAssistantUserPool'
+  PolicyApproverGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: policy-approvers
+      UserPoolId: !Ref 'PolicyAssistantUserPool'
+  PolicyPublisherGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: policy-publishers
+      UserPoolId: !Ref 'PolicyAssistantUserPool'
+  SecurityAuditorGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: security-auditors
+      UserPoolId: !Ref 'PolicyAssistantUserPool'
+  OrganizationAdminGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: organization-admins
+      UserPoolId: !Ref 'PolicyAssistantUserPool'
+  PlatformAdminGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: platform-admins
+      UserPoolId: !Ref 'PolicyAssistantUserPool'
   DispatchDLQ:
     Type: AWS::SQS::Queue
     Properties:
@@ -1258,6 +1692,51 @@ Outputs:
   DocumentMetadataTableName:
     Value: !Ref 'DocumentMetadata'
 Parameters:
+  PublicLegacyAdminAccess:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Preserve legacy administrator access for the established public stack.
+  UseLegacyTableNames:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Keep true for existing stacks. Use false only when creating an isolated pilot stack.
+  EnableBedrockInference:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Global inference switch for answers and optional classifiers.
+  AllowPublicSignup:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Use false with an independently provisioned pilot user pool.
+  EnableTextractOcr:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Allow the worker to start new Textract jobs for scanned PDFs.
+  MonthlyAnalysisLimit:
+    Type: Number
+    Default: 200
+    MinValue: 1
+    MaxValue: 1000
+    Description: Maximum number of new draft impact executions per UTC month.
+  ComplianceOperationsPolicy:
+    Type: String
+    Default: '{}'
+    MaxLength: 2048
+    Description: JSON deadline and retention-day overrides for the compliance case catalogue.
+  EnableAnalysisClassification:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Enable explicit opt-in draft impact classification with the pinned Haiku profile.
+  EnableConflictClassification:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
   BedrockModelId:
     Type: String
     Default: global.anthropic.claude-haiku-5-5

@@ -17,10 +17,12 @@ const entry=Object.entries(result.metafile.outputs).find(([name,meta])=>name.end
 if(!entry||!entry[1].cssBundle)throw new Error('Missing entry bundle or stylesheet');
 const script=path.basename(entry[0]),style=path.basename(entry[1].cssBundle);
 let html=await readFile(path.join(root,'index.html'),'utf8');
-if(!html.includes('./assets/app.js')||!html.includes('./assets/app.css'))throw new Error('Unexpected source entry document');
-html=html.replace('./assets/app.js','./assets/'+script).replace('./assets/app.css','./assets/'+style);
+const sourceScript=/\.\/assets\/app(?:-[A-Z0-9]{8})?\.js/;
+const sourceStyle=/\.\/assets\/app(?:-[A-Z0-9]{8})?\.css/;
+if(!sourceScript.test(html)||!sourceStyle.test(html))throw new Error('Unexpected source entry document');
+html=html.replace(sourceScript,'./assets/'+script).replace(sourceStyle,'./assets/'+style);
 await writeFile(path.join(root,'dist/index.html'),html);
-for(const file of ['privacy.html','terms.html']){const page=await readFile(path.join(root,file),'utf8');await writeFile(path.join(root,'dist',file),page.replace('./assets/app.css','./assets/'+style));}
+for(const file of ['privacy.html','terms.html']){const page=await readFile(path.join(root,file),'utf8');await writeFile(path.join(root,'dist',file),page.replace(sourceStyle,'./assets/'+style));}
 await copyFile(path.join(root,'src/fonts/OFL.txt'),path.join(assets,'OFL.txt'));
 await copyFile(path.join(root,'src/fonts/noto-sans-OFL.txt'),path.join(assets,'noto-sans-OFL.txt'));
 try{await copyFile(path.join(root,'config.json'),path.join(root,'dist/config.json'));}

@@ -102,14 +102,15 @@ def test_isolated_draft_revision_does_not_invalidate_published_facts(services, a
 def test_legacy_edits_preserve_dates_and_explicit_blanks_clear_on_publish(services, day):
     code, draft = change('save_draft', draft=dict(FIELDS, effective_from='2026-11-06', effective_until='2026-11-10'))
     assert code == 200
-    code, live = change('publish', draft['revision'])
+    from tests.unit.policy_workflow import publish_draft
+    code, live = publish_draft('/admin/policies/PILOT-EDIT', draft['revision'])
     assert code == 200 and live['validity_state'] == 'upcoming'
     code, edited = change('save_draft', live['revision'], FIELDS)
     assert code == 200 and edited['draft']['effective_until'] == '2026-11-10'
     code, cleared = change('save_draft', edited['revision'], dict(FIELDS, effective_from='', effective_until=''))
     assert code == 200 and 'effective_from' not in cleared['draft']
     assert request('/policies/PILOT-EDIT')[0] == 404  # Saved draft does not alter the future live snapshot.
-    code, final = change('publish', cleared['revision'])
+    code, final = publish_draft('/admin/policies/PILOT-EDIT', cleared['revision'])
     assert code == 200 and final['validity_state'] == 'active'
     public = request('/policies/PILOT-EDIT')[1]
     assert 'effective_from' not in public and 'effective_until' not in public
@@ -141,7 +142,7 @@ def test_search_keeps_scanning_after_expired_result_without_skipping_cursor(serv
 
 def test_admin_filter_uses_published_dates_not_private_draft(services, day):
     seed(effective_until='2026-11-04', draft_data=dict(FIELDS, effective_from='2027-01-01'))
-    admin={'cognito:groups':['administrators']}
+    admin={'cognito:groups':['policy-editors', 'policy-publishers']}
     rows=request('/admin/policies', claims=admin, params={'validity':'expired'})[1]['policies']
     assert len(rows)==1 and rows[0]['validity_state']=='expired' and rows[0]['has_draft']
     assert request('/admin/policies', claims=admin, params={'validity':'upcoming'})[1]['policies']==[]

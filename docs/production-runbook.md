@@ -3,10 +3,10 @@
 ## Release order
 
 1. Install Python/frontend dependencies. Run Python 3.12 tests, frontend tests/build, SAM validation and SAM build.
-2. Run `deploy_release.py prepare` with the selected notification email. This uploads one immutable code artifact and creates a non-executing change set. Run `inspect` and review adds/modifications/replacements.
-3. Execute the reviewed change set only when the replacement guard passes. Inspect stack events until the update completes; never execute another update while one is active.
-4. If the phase was `index-migration`, prepare/inspect/execute the final phase after the first index is active. Both GSIs must exist before frontend publication. Recovery is disabled in the migration phase.
-5. Publish compiled frontend assets/config and invalidate CloudFront. Verify public HTTP security headers, sign-in redirect and email-confirmation flow.
+2. Verify the Lambda ZIP against its packaging manifest. A separately approved artifact upload must produce a receipt with `Bucket`, `Key`, `VersionId`, `ChecksumSHA256` (Base64) and `region`. Verify that the receipt describes the exact uploaded object version.
+3. Run `deploy_release.py prepare --plan-only` with the built template, packaging manifest, upload receipt, previous production backup and a fresh output directory. Pass `--rollback-template` with an archived native template when the backup omits locations. Its versions and any recorded locations must match. The command writes a pinned template and rollback code references locally. Creating and executing a live Change Set each require separate approval.
+4. Compare the candidate against the actual deployed parameters and template before creating a Change Set. Review the full delta and each processed Lambda `Code.S3ObjectVersion` before execution. Stop on unapproved IAM, data-resource changes, index drift or replacements. Confirm both document indexes are active before frontend publication.
+5. Use the candidate's explicit frontend manifest and retain the current configuration and old assets. Capture any existing HTML keys about to be overwritten, then publish fingerprinted assets before HTML and invalidate the recorded CloudFront paths. Verify public HTTP security headers, sign-in redirect and email-confirmation flow.
 6. Run two-user live acceptance with synthetic data: upload, process, exact download-byte hash, isolation, cited AI, history, policy administration, deletion, and OCR. Keep tokens/passwords/presigned forms out of evidence.
 7. Grant the selected administrator role only after email confirmation. Confirm the SNS subscription email and verify the budget notifications' recipient. Publish real shared policies through the admin interface; no original sample row becomes customer content automatically.
 

@@ -22,6 +22,15 @@ def test_structured_output_only_allows_retrieved_sources_and_saves_valid_answer(
 
 
 @pytest.mark.parametrize("output",[
+    pytest.param(None, id="non-mapping-envelope"),
+    pytest.param(
+        {"stopReason": "tool_use", "output": {"message": {"content": [{"toolUse": []}]}}},
+        id="non-mapping-tool-use",
+    ),
+    pytest.param(
+        {"stopReason": "tool_use", "output": {"message": {"content": {"text": "Unexpected object"}}}},
+        id="non-array-content",
+    ),
     response({"answer":"Claim","sources":["UNKNOWN"]}),
     response({"answer":"Claim","sources":["S1"]},name="delete_account"),
     response({"answer":"Claim","sources":["S1"]},duplicate=True),
@@ -44,20 +53,49 @@ def test_invalid_or_unexpected_model_output_is_rejected_without_history(services
 
 def test_multi_part_answer_preserves_only_verified_source_links(services, ai, monkeypatch):
     data = ready(services)
-    monkeypatch.setattr(ai, "converse", lambda **_: response({
+    output = response({
         "answer": "Model summary is not used.",
         "sources": ["S1"],
         "parts": [
             {"text": "The refund deadline comes from the PDF.", "status": "supported", "sources": ["S1"]},
             {"text": "The shipping fee is unspecified.", "status": "missing", "sources": []},
         ],
-    }))
+    })
+    output["output"]["message"]["content"].insert(0, {"text": "Non-tool provider content."})
+    monkeypatch.setattr(ai, "converse", lambda **_: output)
     code, result = request("/ask", "POST", data={"question": "Refund deadline and shipping fee?", "document_ids": [data["doc_id"]]})
     assert code == 200 and result["grounded"]
     assert [part["source_ids"] for part in result["answer_parts"]] == [["S1"], []]
     assert "Model summary" not in result["answer"]
     assert result["citations"][0]["source_id"] == "S1"
     assert request("/conversations")[1]["conversations"][0]["answer_parts"] == result["answer_parts"]
+
+
+def test_all_missing_parts_use_server_fallback_in_answer_and_history(services, ai, monkeypatch):
+    doc = ready(services)
+    output = response({
+        "answer": "A refund is guaranteed.",
+        "sources": [],
+        "parts": [
+            {"text": "The shipping fee is waived.", "status": "missing", "sources": []},
+            {"text": "The refund arrives tomorrow.", "status": "missing", "sources": []},
+        ],
+    })
+    monkeypatch.setattr(ai, "converse", lambda **_: output)
+
+    code, result = request("/ask", "POST", data={
+        "question": "What are the refund deadline and shipping fee?",
+        "document_ids": [doc["doc_id"]],
+    })
+    fallback = "Tôi không có đủ bằng chứng trong tài liệu để trả lời câu hỏi này."
+    assert code == 200
+    assert result["answer"] == fallback
+    assert result["answer_parts"] == [{"text": fallback, "status": "missing", "source_ids": []}]
+    assert result["grounded"] is False and result["citations"] == []
+    history = request("/conversations")[1]["conversations"]
+    assert len(history) == 1
+    for field in ("answer", "answer_parts", "grounded", "citations"):
+        assert history[0][field] == result[field]
 
 
 @pytest.mark.parametrize(("status", "source_ids"), [

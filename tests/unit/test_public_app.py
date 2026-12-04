@@ -12,6 +12,7 @@ from policy_assistant import app
 from policy_assistant.service import Service
 from tests.unit.test_documents import services, session, submit, event  # noqa: F401
 from tests.unit.pdf_fixture import pdf_bytes
+from tests.unit.policy_workflow import publish_draft
 
 
 def request(path, method="GET", owner="alice", data=None, claims=None, params=None):
@@ -143,6 +144,7 @@ class FakeAI:
 @pytest.fixture
 def ai(services, monkeypatch):
     monkeypatch.setenv("BEDROCK_MODEL_ID", 'global.anthropic.claude-haiku-5-5')
+    monkeypatch.setenv("BEDROCK_INFERENCE_ENABLED", "true")
     fake = FakeAI()
     service = Service(app.document_table, app.table)
     service._clients["bedrock-runtime"] = fake
@@ -230,15 +232,21 @@ def test_no_evidence_returns_refusal_without_model_call(services, ai):
     assert code == 200 and result["grounded"] is False and result["citations"] == [] and ai.calls == []
 
 
-@pytest.mark.parametrize("groups", [["administrators"], "[administrators]", '["administrators"]'])
+@pytest.mark.parametrize("groups", [
+    ["policy-editors", "policy-publishers", "organization-admins", "security-auditors"],
+    "[policy-editors, policy-publishers, organization-admins, security-auditors]",
+    '["policy-editors","policy-publishers","organization-admins","security-auditors"]',
+])
 def test_admin_policy_crud_and_audit(services, groups):
     policy = {"title": "Refund policy", "category": "Support", "content": "Refund within 30 days.", "keywords": ["refund"]}
     assert request("/admin/policies/POL-TEST", "PUT", data=policy)[0] == 403
-    assert request("/admin/policies/POL-TEST", "PUT", data=policy, claims={"cognito:groups": groups})[0] == 200
+    status, draft = request("/admin/policies/POL-TEST", "PATCH", data={"action": "save_draft", "draft": policy}, claims={"cognito:groups": groups})
+    assert status == 200
+    assert publish_draft("/admin/policies/POL-TEST", draft["revision"])[0] == 200
     assert request("/admin/overview", claims={"cognito:groups": groups})[0] == 200
-    assert request("/admin/audit", claims={"cognito:groups": groups})[1]["events"][0]["action"] == "policy.put"
+    assert request("/admin/audit", claims={"cognito:groups": groups})[1]["events"][0]["action"] == "policy.publish"
     assert request("/admin/policies/POL-TEST", "DELETE", claims={"cognito:groups": groups})[0] == 200
-    assert "Item" not in app.table.get_item(Key={"policy_id": "POL-TEST"})
+    assert app.table.get_item(Key={"policy_id": "POL-TEST"})["Item"]["publication_state"] == "deleted"
 
 
 def test_recovery_marks_exhausted_job_failed(services):
@@ -337,6 +345,8 @@ def test_unpublished_legacy_policies_do_not_become_customer_content(services, ai
 
 
 def test_generation_client_uses_stack_region_and_disables_automatic_retries(services, monkeypatch):
+    monkeypatch.setenv("BEDROCK_MODEL_ID", "global.anthropic.claude-haiku-5-5")
+    monkeypatch.setenv("BEDROCK_INFERENCE_ENABLED", "true")
     service = Service(app.document_table, app.table)
     generation = object()
     calls = []
@@ -362,7 +372,9 @@ def test_customer_cannot_raise_reasoning_budget_or_override_model(services, ai, 
 def test_admin_publication_indexes_separate_clauses_with_context(services, ai):
     content = "1. Lỗi sản phẩm được đề nghị kiểm tra.\n2. Đổi ý yêu cầu chưa mở hộp."
     policy = {"title": "Điều kiện mẫu", "category": "Thử nghiệm", "content": content, "keywords": ["đổi trả"]}
-    code, _ = request("/admin/policies/SECTION-TEST", "PUT", data=policy, claims={"cognito:groups": ["administrators"]})
+    code, draft = request("/admin/policies/SECTION-TEST", "PATCH", data={"action": "save_draft", "draft": policy}, claims={"cognito:groups": ["policy-editors"]})
+    assert code == 200
+    code, _ = publish_draft("/admin/policies/SECTION-TEST", draft["revision"])
     assert code == 200
     item = app.table.get_item(Key={"policy_id": "SECTION-TEST"})["Item"]
     assert item["content"] == content and "search_chunks" not in item and "embedding_model" not in item

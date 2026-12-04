@@ -67,7 +67,7 @@ sam build
 python -m http.server 8080 --bind 127.0.0.1 --directory frontend/dist
 ```
 
-Use Python 3.12 for the Lambda-runtime test pass. Tests use mocked AWS services; deployed integration tests skip unless `AWS_SAM_STACK_NAME` is explicitly set. Protected policy tests also require `POLICY_ASSISTANT_ID_TOKEN` to be set privately. Data-specific read-only tests use explicit `POLICY_ASSISTANT_TEST_POLICY_ID` and `POLICY_ASSISTANT_TEST_KEYWORD`; production does not auto-publish demo samples. Run `scripts/smoke_live.py --ocr` for disposable full acceptance. A skipped live test is not deployment evidence.
+Use Python 3.12 for the Lambda-runtime test pass. Tests use mocked AWS services; deployed integration tests skip unless `AWS_SAM_STACK_NAME` is explicitly set. Protected policy tests also require `POLICY_ASSISTANT_ID_TOKEN` to be set privately. Data-specific read-only tests use explicit `POLICY_ASSISTANT_TEST_POLICY_ID` and `POLICY_ASSISTANT_TEST_KEYWORD`. The historical `scripts/smoke_live.py --ocr` scenario targets the earlier administrator-group release. See [Phase 1 rollout requirements](docs/security/authorization.md#rollout-and-remaining-boundaries) for role-aware acceptance.
 
 The compiled frontend reads public configuration from `config.json`; `frontend/config.example.json` is deliberately unconfigured. An unconfigured preview shows a connection notice and disables sign-in. Real authentication requires a deployed user pool and a registered callback URL. Local callback: `http://localhost:8080/`, not a nested source path.
 
@@ -95,15 +95,15 @@ The release helper packages the verified build, rejects stale runtime modules, r
 
 The rollout does not guess owners for historical metadata. Existing objects under `uploads/` are retained; only the new `quarantine/` prefix has two-day temporary cleanup. Old metadata without a verifiable owner stays inaccessible. Legacy policy rows are hidden until an administrator explicitly publishes actual customer content. Do not present the original sample policies as real business rules.
 
-## First administrator
+## Assigning a staff role
 
-Register and confirm the chosen owner email on the deployed website. Then an AWS operator runs:
+After the Cognito role groups exist, register and confirm the staff email. An authorized AWS operator can assign one role per invocation. For example, this grants aggregate metrics access:
 
 ```powershell
-python scripts/bootstrap_admin.py --email OWNER_EMAIL
+python scripts/bootstrap_admin.py --email OWNER_EMAIL --group organization-admins
 ```
 
-The helper refuses absent, disabled or unconfirmed accounts. Sign out and in again after the group grant. The public API never lets a customer grant themselves an administrative role.
+The helper requires an explicit group from the [permission matrix](docs/security/authorization.md) and an active, confirmed account. Sign out and in again after the group grant.
 
 ## Main files
 

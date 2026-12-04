@@ -1,10 +1,12 @@
 import json
+import logging
 import os
 import sys
 from unittest.mock import patch
 
 import boto3
 import pytest
+from botocore.exceptions import ClientError
 from moto import mock_aws
 
 # Add policy_assistant to path for imports
@@ -105,6 +107,7 @@ def _create_apigw_event(path: str, method: str = "GET", path_parameters: dict = 
             "user-agent": "pytest"
         },
         "requestContext": {
+            "authorizer": {"jwt": {"claims": {"sub": "catalog-test-user", "token_use": "id"}}},
             "accountId": "123456789012",
             "apiId": "test-api",
             "domainName": "localhost:3000",
@@ -127,6 +130,50 @@ def _create_apigw_event(path: str, method: str = "GET", path_parameters: dict = 
         "body": None,
         "isBase64Encoded": False
     }
+
+
+class TestRequestTelemetry:
+    @pytest.mark.parametrize(("path", "parameters", "keyword", "method", "request_id", "route", "status"), [
+        ("/Prod/policies", {}, "private-search-term", "GET", "abc123=", "policies", 200),
+        ("/Prod/policies/private-id", {"policy_id": "private-id"}, None, "GET", "abc123=", "policies", 404),
+        ("/unknown/private-id", {}, None, "PRIVATE-VERB", "invalid request id", "unknown", 405),
+    ])
+    def test_logs_only_bounded_request_fields(
+        self, policies_table, caplog, path, parameters, keyword, method, request_id, route, status
+    ):
+        event = _create_apigw_event(path, method, parameters, {"keyword": keyword})
+        event["requestContext"]["requestId"] = request_id
+        caplog.clear()
+
+        response = app.lambda_handler(event, None)
+
+        records = [record for record in caplog.records if '"event": "api_request"' in record.getMessage()]
+        assert len(records) == 1
+        assert records[0].levelno == logging.INFO
+        entry = json.loads(records[0].getMessage())
+        assert entry.keys() == {"event", "request_id", "method", "route", "status", "duration_ms"}
+        assert entry["request_id"] == ("abc123=" if request_id == "abc123=" else "unknown")
+        assert entry["method"] == ("GET" if method == "GET" else "unknown")
+        assert entry["route"] == route
+        assert entry["status"] == response["statusCode"] == status
+        assert entry["duration_ms"] >= 0
+        for private_value in ("private-search-term", "private-id", "PRIVATE-VERB", "invalid request id"):
+            assert private_value not in caplog.text
+
+    def test_backend_error_omits_provider_details(self, policies_table, caplog):
+        event = _create_apigw_event("/policies", query_parameters={"keyword": "private-search-term"})
+        error = ClientError({"Error": {"Code": "InternalServerError", "Message": "private-provider-details"}}, "Scan")
+        caplog.clear()
+
+        with patch.object(app.table, "scan", side_effect=error):
+            response = app.lambda_handler(event, None)
+
+        records = [record for record in caplog.records if '"event": "api_request"' in record.getMessage()]
+        assert len(records) == 1
+        assert records[0].levelno == logging.ERROR
+        assert json.loads(records[0].getMessage())["status"] == response["statusCode"] == 500
+        assert "private-search-term" not in caplog.text
+        assert "private-provider-details" not in caplog.text
 
 
 class TestGetPolicyById:
@@ -158,7 +205,7 @@ class TestGetPolicyById:
         assert response["statusCode"] == 404
         body = json.loads(response["body"])
         assert body["error"] == "Not found"
-        assert "POL-999" in body["message"]
+        assert body["message"] == "Policy not found"
 
     def test_get_policy_by_id_empty_id(self, policies_table):
         """Test 400 when policy_id is empty."""
@@ -1383,21 +1430,35 @@ class TestCognitoAuthorization:
     def test_policy_routes_require_authorizer(self):
         """Test that policy routes require the JWT authorizer."""
         template = self._load_template()
-        function = template["Resources"]["PolicyAssistantFunction"]
-        events = function["Properties"]["Events"]
-        # GetPolicyById requires the authorizer
-        assert events["GetPolicyById"]["Properties"]["Auth"]["Authorizer"] == "PolicyAssistantAuthorizer"
-        # SearchPolicies requires the authorizer
-        assert events["SearchPolicies"]["Properties"]["Auth"]["Authorizer"] == "PolicyAssistantAuthorizer"
+        paths = template["Resources"]["PolicyAssistantApi"]["Properties"]["DefinitionBody"]["paths"]
+        for path in ("/policies", "/policies/{policy_id}"):
+            assert paths[path]["get"]["security"] == [{"PolicyAssistantAuthorizer": []}]
 
     def test_health_check_route_is_public(self):
         """Test that /health route remains public (no authorizer)."""
         template = self._load_template()
-        function = template["Resources"]["PolicyAssistantFunction"]
-        events = function["Properties"]["Events"]
-        health_event = events["HealthCheck"]
-        # HealthCheck should NOT have Auth (remains public)
-        assert "Auth" not in health_event["Properties"]
+        properties = template["Resources"]["PolicyAssistantApi"]["Properties"]
+        assert properties["DefinitionBody"]["paths"]["/health"]["get"]["security"] == [{"NONE": []}]
+        assert properties["Auth"]["DefaultAuthorizer"] == "PolicyAssistantAuthorizer"
+
+    def test_shared_invoke_permission_is_scoped_to_prod(self):
+        resources = self._load_template()["Resources"]
+        main = resources["PolicyAssistantFunction"]["Properties"]
+        assert all(event["Type"] != "HttpApi" for event in main.get("Events", {}).values())
+        permissions = {
+            name: resource["Properties"]
+            for name, resource in resources.items()
+            if resource["Type"] == "AWS::Lambda::Permission"
+            and resource["Properties"]["FunctionName"] == "PolicyAssistantFunction"
+        }
+        assert permissions == {
+            "PolicyAssistantSharedApiPermission": {
+                "Action": "lambda:InvokeFunction",
+                "FunctionName": "PolicyAssistantFunction",
+                "Principal": "apigateway.amazonaws.com",
+                "SourceArn": "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${PolicyAssistantApi}/Prod/*/*",
+            },
+        }
 
     def test_existing_cloudwatch_monitoring_preserved(self):
         """Test that existing CloudWatch monitoring resources remain present."""
@@ -1415,10 +1476,8 @@ class TestCognitoAuthorization:
     def test_search_request_parameters_not_supported_on_httpapi(self):
         """Test that HTTP API events do not use RequestParameters (REST-only feature)."""
         template = self._load_template()
-        function = template["Resources"]["PolicyAssistantFunction"]
-        events = function["Properties"]["Events"]
-        search = events["SearchPolicies"]
-        assert "RequestParameters" not in search["Properties"]
+        paths = template["Resources"]["PolicyAssistantApi"]["Properties"]["DefinitionBody"]["paths"]
+        assert "RequestParameters" not in paths["/policies"]["get"]
 
     def test_iam_policy_least_privilege(self):
         """Test Lambda IAM policy has only required DynamoDB actions on table ARN."""
@@ -1428,7 +1487,9 @@ class TestCognitoAuthorization:
         statement = policies[0]["Statement"][0]
         assert statement["Effect"] == "Allow"
         actions = statement["Action"]
-        assert sorted(actions) == ["dynamodb:DeleteItem", "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Scan"]
+        assert sorted(actions) == [
+            "dynamodb:ConditionCheckItem", "dynamodb:DeleteItem", "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Scan",
+        ]
         # Resource is !GetAtt PoliciesTable.Arn (parsed as string or dict by loader)
         resource_ref = statement["Resource"]
         assert (isinstance(resource_ref, dict) and "Fn::GetAtt" in resource_ref) or (isinstance(resource_ref, str) and "PoliciesTable" in resource_ref)
@@ -1457,24 +1518,19 @@ class TestCognitoAuthorization:
     def test_document_routes_exist(self):
         """Test that document ingestion routes are configured in template."""
         template = self._load_template()
-        function = template["Resources"]["PolicyAssistantFunction"]
-        events = function["Properties"]["Events"]
-        assert "UploadSession" in events
-        assert "SubmitDocument" in events
-        assert "DocumentStatus" in events
-        assert "DocumentDownload" in events
-        # All protected by JWT
-        for name in ["UploadSession", "SubmitDocument", "DocumentStatus", "DocumentDownload"]:
-            assert events[name]["Properties"]["Auth"]["Authorizer"] == "PolicyAssistantAuthorizer"
+        paths = template["Resources"]["PolicyAssistantApi"]["Properties"]["DefinitionBody"]["paths"]
+        for method, path in (
+            ("post", "/documents/upload-session"),
+            ("post", "/documents/submit"),
+            ("post", "/documents/submit-versioned"),
+            ("get", "/documents/{doc_id}/status"),
+            ("get", "/documents/{doc_id}/download"),
+        ):
+            assert paths[path][method]["security"] == [{"PolicyAssistantAuthorizer": []}]
 
     def test_existing_pagination_preserved(self):
         """Test that cursor-based pagination configuration remains present."""
         template = self._load_template()
-        function = template["Resources"]["PolicyAssistantFunction"]
-        events = function["Properties"]["Events"]
-        # SearchPolicies event should still exist
-        assert "SearchPolicies" in events
-        # GetPolicyById event should still exist
-        assert "GetPolicyById" in events
-        # HealthCheck event should still exist
-        assert "HealthCheck" in events
+        paths = template["Resources"]["PolicyAssistantApi"]["Properties"]["DefinitionBody"]["paths"]
+        for path in ("/policies", "/policies/{policy_id}", "/health"):
+            assert "get" in paths[path]

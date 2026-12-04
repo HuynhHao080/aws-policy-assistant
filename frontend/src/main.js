@@ -4,16 +4,29 @@ import {FeedbackStore,feedbackReasons} from './feedback.js';
 import {LatestTask,pollDocument} from './ui-flow.js';
 import {ShopEditor,shopFields} from './shop-editor.js';
 import { UserManager, WebStorageStateStore, Log } from 'oidc-client-ts';
-import { createApi, uploadPdf, statusText, pdfErrorText } from './api.js';
+import { createApi, submitPdf, uploadPdf, statusText, pdfErrorText } from './api.js';
 import { PolicyEditor, policyStates, validityStates, validityText } from './policy-editor.js';
 import { SavedPolicies, policyLinkRoute } from './policy-library.js';
 import { SupportClient, supportStates, supportCategories, supportPriorities, questionPayload } from './support-client.js';
+import { createIntelligenceDashboard } from './dashboard.js';
+import { createConflictReview } from './conflict-review.js';
+import { createAnalysisWorkspace } from './analysis-workspace.js';
+import { createComplianceWorkspace } from './compliance-workspace.js';
+import { extractAnswer } from './local-answer.js';
 
 Log.setLevel(Log.NONE);
 const $ = id => document.getElementById(id);
-const state = { user:null, profile:null, docs:[], docToken:null, historyToken:null, policyToken:null, policyKeyword:'', auditToken:null, selected:new Set(), cache:new Map(), view:'assistant' };
+const keepSeparate=document.createElement('input');
+keepSeparate.type='checkbox';
+const keepSeparateLabel=document.createElement('label');
+keepSeparateLabel.className='consent-line';
+keepSeparateLabel.append(keepSeparate,'Giữ thành tài liệu riêng dù trùng nội dung');
+$('pdf-file').after(keepSeparateLabel);
+const state = { user:null, profile:null, localAnswers:[], docs:[], docToken:null, historyToken:null, policyToken:null, policyKeyword:'', auditToken:null, selected:new Set(), cache:new Map(), view:'assistant' };
 let manager, api, config;
 const latestTasks=new LatestTask();
+const intelligence=createIntelligenceDashboard(()=>loadIntelligence());
+$('usage-overview').before(intelligence.root);
 const savedPolicies = new SavedPolicies({
   getItem: key => localStorage.getItem(key),
   setItem: (key, value) => localStorage.setItem(key, value),
@@ -33,13 +46,78 @@ const supportClient=new SupportClient((path,options)=>{needApi();return api(path
 const policyEditor=new PolicyEditor((path,options)=>{needApi();return api(path,options);},renderPolicyEditorStatus);
 const labels = {assistant:'Trợ lý chính sách',documents:'Tài liệu của tôi',policies:'Chính sách chung',history:'Lịch sử hỏi đáp',support:'Yêu cầu hỗ trợ',shop:'Thông tin shop',admin:'Quản trị',account:'Tài khoản'};
 function node(tag, content, className) { const element=document.createElement(tag); if(content!==undefined) element.textContent=content; if(className) element.className=className; return element; }
+const analysisWorkspace = createAnalysisWorkspace({
+  node, request:(path,options)=>{needApi();return api(path,options);}, allowed:()=>can('analysis.run'),
+  canCreateCase:()=>can('compliance.create'),
+  createCase:reference=>complianceWorkspace.create(reference),
+});
+const analysisTab = node('button','Phân tích');
+analysisTab.id='admin-tab-analysis';
+analysisTab.type='button';
+analysisTab.dataset.adminTarget='analysis';
+analysisTab.setAttribute('role','tab');
+analysisTab.setAttribute('aria-controls','admin-panel-analysis');
+analysisTab.setAttribute('aria-selected','false');
+analysisTab.tabIndex=-1;
+document.querySelector('.admin-tabs').append(analysisTab);
+const analysisPanel=node('section',undefined,'hidden');
+analysisPanel.id='admin-panel-analysis';
+analysisPanel.dataset.adminPanel='analysis';
+analysisPanel.setAttribute('role','tabpanel');
+analysisPanel.setAttribute('aria-labelledby',analysisTab.id);
+analysisPanel.append(node('h2','Phân tích chính sách'),analysisWorkspace.root);
+$('admin-panel-audit').after(analysisPanel);
+const complianceWorkspace = createComplianceWorkspace({
+  node, button, request:(path,options)=>{needApi();return api(path,options);},
+  can, onOpen:()=>adminSection('compliance',true),
+});
+const complianceTab=node('button','Tuân thủ','hidden');
+complianceTab.id='admin-tab-compliance';
+complianceTab.type='button';
+complianceTab.dataset.adminTarget='compliance';
+complianceTab.setAttribute('role','tab');
+complianceTab.setAttribute('aria-controls','admin-panel-compliance');
+complianceTab.setAttribute('aria-selected','false');
+complianceTab.tabIndex=-1;
+document.querySelector('.admin-tabs').append(complianceTab);
+const compliancePanel=node('section',undefined,'hidden');
+compliancePanel.id='admin-panel-compliance';
+compliancePanel.dataset.adminPanel='compliance';
+compliancePanel.setAttribute('role','tabpanel');
+compliancePanel.setAttribute('aria-labelledby',complianceTab.id);
+compliancePanel.append(node('h2','Hồ sơ tuân thủ'),complianceWorkspace.root);
+analysisPanel.after(compliancePanel);
 function noticeAt(target,message,error=false){target.replaceChildren(node('span',message,'notice-message'));const close=node('button','×','notice-dismiss');close.type='button';close.setAttribute('aria-label','Ẩn thông báo');close.onclick=()=>target.classList.add('hidden');target.append(close);target.className=`notice${error?' error':''}`;target.setAttribute('role',error?'alert':'status');}
 function notify(message,error=false){if($('ticket-dialog').open){noticeAt($('ticket-dialog-notice'),message,error);return;}noticeAt($('notice'),message,error);}
 function fail(error){const message=error.status===401?'Phiên đăng nhập đã hết hạn hoặc bạn chưa đăng nhập. Hãy đăng nhập để tiếp tục.':error.status===403?'Tài khoản này không có quyền thực hiện thao tác.':error.status===429?'Đã đạt hạn mức sử dụng trong ngày hoặc tháng. Hãy kiểm tra hạn mức và thử lại sau.':error instanceof TypeError&&/fetch|network/i.test(error.message)?'Kết nối bị gián đoạn. Hãy kiểm tra trạng thái trước khi gửi lại để tránh tạo trùng dữ liệu.':error.message||'Chưa thể hoàn tất. Vui lòng thử lại.';notify(message,true);}
 function button(label,action,className='text-button') { const item=node('button',label,className);item.type='button';item.addEventListener('click',()=>guard(item,action));return item; }
 async function guard(control,action) { if(control?.disabled)return; if(control){control.disabled=true;control.setAttribute('aria-busy','true');}try{return await action();}catch(error){fail(error);}finally{if(control){control.disabled=false;control.removeAttribute('aria-busy');}if(control?.closest('#admin-policy-form')||['new-policy','restore-policy','review-policy-deadlines'].includes(control?.id))renderPolicyEditorStatus();if(control?.closest('#ticket-dialog'))renderSupportControls();if(control?.closest('#shop-form')||control?.id==='reload-shop')renderShopControls();} }
 function needApi() { if(!api)throw new Error('Dịch vụ chưa được kết nối.');if(!state.user)throw Object.assign(new Error('Vui lòng đăng nhập.'),{status:401}); }
-function groups() { const value=state.profile?.groups||[];return Array.isArray(value)?value:String(value).replace(/[\[\]"]/g,'').split(',').map(s=>s.trim()); }
+const adminPermissions = {
+  overview:'operations.read', policies:'policy.read', support:'support.read',
+  shop:'shop.read', quality:'quality.read', audit:'audit.read', analysis:'analysis.run', compliance:'compliance.queue',
+};
+function can(permission) {
+  return Array.isArray(state.profile?.permissions) && state.profile.permissions.includes(permission);
+}
+function adminViews() {
+  return Object.keys(adminPermissions).filter(key=>can(adminPermissions[key]));
+}
+function canReadIntelligence() {
+  return can('operations.read')&&can('quality.read');
+}
+function renderAdminAccess() {
+  const views=adminViews();
+  $('admin-nav').classList.toggle('hidden',!views.length);
+  intelligence.root.classList.toggle('hidden',!canReadIntelligence());
+  document.querySelectorAll('[data-admin-target]').forEach(control=>{
+    control.classList.toggle('hidden',!views.includes(control.dataset.adminTarget));
+  });
+  const selected=document.querySelector('.admin-tabs [aria-selected="true"]')?.dataset.adminTarget;
+  adminSection(views.includes(selected)?selected:views[0]);
+  renderPolicyEditorStatus();
+  renderShopControls();
+}
 function signedIn() {
   savedPolicies.selectAccount(state.user?.profile?.sub);
   $('saved-policy-count').textContent = savedPolicies.items.length;
@@ -51,7 +129,8 @@ function signedIn() {
   document.querySelector('.danger-zone').classList.toggle('hidden',!state.user);
 
   $('support-limit-note').textContent=`Chỉ chia sẻ thông tin bạn nhập. PDF và lịch sử hỏi đáp không tự đính kèm. Không gửi email tự động; xem phản hồi tại mục này. Tối đa ${state.profile?.limits?.tickets_per_day??5} yêu cầu/ngày UTC, 20 tin nhắn/yêu cầu; lưu tối đa 90 ngày từ khi tạo.`;
-  $('account-label').textContent=state.profile?.email||'Khách';$('avatar').textContent=(state.profile?.email||'P')[0].toUpperCase();$('auth-button').textContent=state.user?'Đăng xuất':'Đăng nhập / Đăng ký';$('admin-nav').classList.toggle('hidden',!groups().includes('administrators'));
+  $('account-label').textContent=state.profile?.email||'Khách';$('avatar').textContent=(state.profile?.email||'P')[0].toUpperCase();$('auth-button').textContent=state.user?'Đăng xuất':'Đăng nhập / Đăng ký';
+  renderAdminAccess();
   $('profile-info').replaceChildren();
   if(state.profile){
     const limits = state.profile.limits;
@@ -66,7 +145,11 @@ function signedIn() {
       stats.append(stat);
     }
     $('profile-info').append(node('p', state.profile.email, 'profile-email'), node('p', 'Hạn mức mỗi ngày (UTC)', 'small muted'), stats);
-    if(!state.profile.ai_available)notify('AI chưa được cấu hình. Bạn vẫn có thể quản lý tài liệu và tìm chính sách.');}
+  }
+  const sourceOnly = $('answer-source-only');
+  sourceOnly.disabled = state.profile?.ai_available === false;
+  if (sourceOnly.disabled) sourceOnly.checked = true;
+  $('answer-mode-note').classList.toggle('hidden', !state.user || !sourceOnly.checked);
 }
 let followupContext = null;
 const followupBox = node('div', undefined, 'followup-context hidden');
@@ -90,17 +173,17 @@ $('question').before(pinnedPolicyBox);
 
 function setPinnedPolicy(policy) {
   pinnedPolicy = policy;
-  pinnedPolicyLabel.textContent = policy ? `Chỉ tra cứu trong ${policy.title}` : '';
+  pinnedPolicyLabel.textContent = policy ? `Chỉ tra cứu trong ${policy.title}${policy.effectiveOn ? ' · ngày ' + policy.effectiveOn + ' (UTC+7)' : ''}` : '';
   pinnedPolicyBox.classList.toggle('hidden', !policy);
   $('source-scope').disabled = Boolean(policy);
   renderSources();
 }
 
-async function askFromPolicy(policy) {
+async function askFromPolicy(policy, effectiveOn = null) {
   const epoch = sessionEpoch;
   if (!await navigate('assistant', {focus:true}) || !state.user || epoch !== sessionEpoch || state.view !== 'assistant') return;
   setFollowupContext(null);
-  setPinnedPolicy({id:policy.policy_id, title:policy.title});
+  setPinnedPolicy({id:policy.policy_id, title:policy.title, effectiveOn});
   $('question').focus();
 }
 
@@ -114,12 +197,21 @@ async function startFollowup(question, result) {
   const epoch = sessionEpoch;
   if (state.view !== 'assistant' && !await navigate('assistant', {focus:true})) return;
   if (!state.user || epoch !== sessionEpoch) return;
-  setPinnedPolicy(result.source_policy_id ? {id:result.source_policy_id, title:result.source_policy_title || result.source_policy_id} : null);
-  setFollowupContext({question, conversationId:result.conversation_id});
+  setPinnedPolicy(result.source_policy_id ? {id:result.source_policy_id, title:result.source_policy_title || result.source_policy_id, effectiveOn:result.source_effective_on} : null);
+  if (result.local_answer) {
+    $('answer-source-only').checked = true;
+    $('answer-mode-note').classList.remove('hidden');
+    $('source-scope').value = result.source_scope;
+    state.selected.clear();
+    for (const id of result.source_document_ids) state.selected.add(id);
+    renderSources();
+  }
+  setFollowupContext({question, conversationId:result.conversation_id, local:result.local_answer === true});
   $('question').focus();
 }
 
 function clearPrivateState() {
+  keepSeparate.checked=false;
   if (sourceDialog.open) sourceDialog.close();
   setFollowupContext(null);
   setPinnedPolicy(null);
@@ -141,8 +233,12 @@ function clearPrivateState() {
   supportClient.clear();resetAdminQueue();customerTicketRows.clear();customerTicketFilter.value='all';customerTicketStatus.textContent='';ticketToken=null;adminTicketToken=null;ticketListEpoch++;adminTicketListEpoch++;
   $('ticket-dialog').close();$('ticket-thread').replaceChildren();$('new-ticket-form').reset();setSupportAnswer('');$('ticket-reply-form').reset();$('ticket-note-form').reset();$('ticket-takeover-form').reset();$('ticket-internal-notes').replaceChildren();$('ticket-assignment-history').replaceChildren();$('ticket-assignment-label').textContent='';$('ticket-note-count').textContent='';$('ticket-staff-controls').classList.add('hidden');
   policyEditor.clear();adminPolicyToken=null;adminPolicyKeyword='';adminListEpoch++;
-  sessionEpoch++;state.user=null;state.profile=null;state.docs=[];state.selected.clear();state.cache.clear();state.docToken=null;state.historyToken=null;
+  $('answer-source-only').checked = false;
+  sessionEpoch++;state.user=null;state.profile=null;state.localAnswers=[];state.docs=[];state.selected.clear();state.cache.clear();state.docToken=null;state.historyToken=null;
   for(const id of ['answer-area','history-list','documents-list','source-selector','audit-list','usage-overview','policy-results','admin-policy-list','ticket-list','admin-ticket-list'])$(id).replaceChildren();
+  intelligence.clear();
+  analysisWorkspace.clear();
+  complianceWorkspace.clear();
   $('question').value='';updateQuestionControls();$('pdf-file').value='';$('upload-status').textContent='';$('delete-confirmation').value='';fillPolicyEditor(null);$('admin-policy-keyword').value='';$('more-admin-policies').classList.add('hidden');
   $('notice').classList.add('hidden');signedIn();
 }
@@ -150,7 +246,7 @@ async function navigate(view,{historyMode='push',focus=false}={}) {
   const linkedPolicy = policyLinkRoute(view);
   if (linkedPolicy) view = 'policies';
   if(!Object.hasOwn(labels,view))view='assistant';
-  if(view==='admin'&&!groups().includes('administrators')){view='account';notify('Quản trị chỉ dành cho tài khoản được cấp quyền.',true);}
+  if(view==='admin'&&!adminViews().length){view='account';notify('Quản trị chỉ dành cho tài khoản được cấp quyền.',true);}
   if(state.view==='admin'&&view!=='admin'&&(policyEditor.dirty||shopEditor.dirty)&&!confirm('Rời trang khi có thay đổi chưa lưu?'))return false;
   if(state.view!==view&&(state.view==='support'||$('ticket-dialog').open)&&supportUnsaved()&&!confirm('Rời trang khi nội dung hỗ trợ chưa được gửi?'))return false;
   state.view=view;
@@ -222,8 +318,7 @@ async function loadDocs(more=false) {
     }
     if (doc.status === 'awaiting_upload') {
       actions.append(button('Gửi xử lý', async () => {
-        await api('/documents/submit', {method:'POST', body:{doc_id:doc.doc_id, s3_key:doc.s3_key}});
-        await trackDocument(doc.doc_id);
+        await trackDocument(await submitPdf(api, doc.doc_id, doc.s3_key));
       }, 'secondary'));
     }
     if(doc.status!=='deleting')actions.append(button('Đổi tên',async()=>{const title=prompt('Tên tài liệu mới',doc.title||doc.filename);if(!title?.trim())return;await api(`/documents/${doc.doc_id}`,{method:'PATCH',body:{title}});await loadDocs();}),button('Xóa',async()=>{if(!confirm(`Xóa vĩnh viễn PDF “${doc.title||doc.filename}” và dữ liệu trích xuất?`))return;await api(`/documents/${doc.doc_id}`,{method:'DELETE'});state.selected.delete(doc.doc_id);state.cache.delete(doc.doc_id);notify('Đã tiếp nhận yêu cầu xóa tài liệu.');await loadDocs();}));
@@ -256,6 +351,9 @@ function clearDocumentPreview() {
   $('document-page-number').textContent = '';
   $('document-text-status').textContent = '';
   $('document-text-content').replaceChildren();
+  $('document-citation-preview').classList.add('hidden');
+  $('document-citation-preview').replaceChildren();
+  $('document-text-full-page').open = true;
   $('document-text-find-tools').classList.add('hidden');
   $('document-text-find').value = '';
   $('document-text-matches').textContent = '';
@@ -265,67 +363,121 @@ function clearDocumentPreview() {
   for (const id of ['previous-document-page', 'next-document-page', 'copy-document-page', 'download-document-page']) $(id).disabled = true;
 }
 
+function pdfTextMatches(text, phrase, fold) {
+  const query = fold(phrase).replace(/\s+/gu, ' ').trim();
+  if (!query) return [];
+  let normalized = '';
+  const offsets = [];
+  for (const part of text.matchAll(/\s+|\P{M}\p{M}*|\p{M}+/gu)) {
+    const piece = /^\s/u.test(part[0]) ? ' ' : fold(part[0]);
+    normalized += piece;
+    for (let i = 0; i < piece.length; i++) {
+      offsets.push([part.index, part.index + part[0].length]);
+    }
+  }
+  const matches = [];
+  for (let index = normalized.indexOf(query); index !== -1; index = normalized.indexOf(query, index + query.length)) {
+    matches.push([offsets[index][0], offsets[index + query.length - 1][1]]);
+  }
+  return matches;
+}
+
 function renderDocumentText() {
-  const query = historySearchText($('document-text-find').value).trim();
+  const query = $('document-text-find').value.trim();
+  const citation = documentPreview?.citation;
   let matches = 0;
-  const fragments = (documentPreview?.chunks || []).map(text => {
+  const fragments = (documentPreview?.chunks || []).map((text, chunk) => {
     const paragraph = node('p', undefined, 'document-text-fragment');
-    if (!query) {
-      paragraph.textContent = text;
-      return paragraph;
-    }
-    let normalized = '';
-    const starts = [];
-    const ends = [];
-    for (const part of text.matchAll(/\P{M}\p{M}*|\p{M}+/gu)) {
-      const folded = historySearchText(part[0]);
-      normalized += folded;
-      for (let i = 0; i < folded.length; i++) {
-        starts.push(part.index);
-        ends.push(part.index + part[0].length);
-      }
-    }
+    const ranges = query ? pdfTextMatches(text, query, historySearchText)
+      : citation?.chunk === chunk ? [citation.range] : [];
     let previous = 0;
-    let index = normalized.indexOf(query);
-    while (index !== -1) {
-      const start = starts[index];
-      const end = ends[index + query.length - 1];
-      paragraph.append(text.slice(previous, start), node('mark', text.slice(start, end)));
-      matches++;
+    for (const [start, end] of ranges) {
+      const mark = node('mark', text.slice(start, end), query ? undefined : 'document-citation-mark');
+      paragraph.append(text.slice(previous, start), mark);
       previous = end;
-      index = normalized.indexOf(query, index + query.length);
     }
+    if (query) matches += ranges.length;
     paragraph.append(text.slice(previous));
     return paragraph;
   });
   $('document-text-content').replaceChildren(...fragments);
-  $('document-text-matches').textContent = query ? `${matches} kết quả trong các đoạn hiển thị` : '';
+  $('document-text-matches').textContent = query ? String(matches) + ' kết quả trong các đoạn hiển thị' : '';
 }
 
-async function openDocumentText(docId, page = 1) {
+function pdfCitationFocus(passage, question) {
+  const markers = value => historySearchText(value).replace(/\s+/gu, ' ').match(/\b(?:ngay|tuan|thang|nam) thu \d{1,4}\b/gu) || [];
+  const references = new Set(markers(question));
+  if (references.size !== 1 || typeof Intl.Segmenter !== 'function') return null;
+  const [reference] = references;
+  if (markers(passage).filter(marker => marker === reference).length !== 1) return null;
+  const compact = passage.replace(/\s+/gu, ' ').trim();
+  const sentences = new Intl.Segmenter('vi', {granularity:'sentence'}).segment(compact);
+  for (const {segment} of sentences) {
+    const sentence = segment.trim();
+    if (!markers(sentence).includes(reference)) continue;
+    if (sentence.length > 240 || !/[.!?]$/u.test(sentence)) return null;
+    const [match] = pdfTextMatches(passage, sentence, value => value.normalize('NFC'));
+    return match || null;
+  }
+  return null;
+}
+
+function showPdfCitation(chunks, citedSource) {
+  const excerpt = citedSource?.excerpt;
+  if (typeof excerpt !== 'string' || !excerpt.trim()) return null;
+  for (const [chunk, text] of chunks.entries()) {
+    const [excerptRange] = pdfTextMatches(text, excerpt, value => value.normalize('NFC'));
+    if (!excerptRange) continue;
+    const passage = text.slice(...excerptRange);
+    const focused = pdfCitationFocus(passage, citedSource.question);
+    const range = focused ? focused.map(offset => offset + excerptRange[0]) : excerptRange;
+    const preview = $('document-citation-preview');
+    const paragraph = node('p');
+    paragraph.append(node('mark', text.slice(...range), 'document-citation-mark'));
+    const shorter = range[0] !== excerptRange[0] || range[1] !== excerptRange[1];
+    preview.append(node('h3', shorter ? 'Câu chứa mốc được hỏi' : 'Đoạn được trích dẫn'), paragraph);
+    if (shorter) {
+      const details = node('details', undefined, 'document-citation-context');
+      details.append(node('summary', 'Toàn bộ đoạn trích'), node('p', passage));
+      preview.append(details);
+    }
+    preview.classList.remove('hidden');
+    $('document-text-full-page').open = false;
+    return {chunk, range};
+  }
+  return null;
+}
+
+async function openDocumentText(docId, page = 1, evidenceVersion = null, citedSource = null) {
   const dialog = $('document-text-dialog');
   const isCurrent = latestTasks.begin('document-preview');
-  const search = documentPreview?.docId === docId ? $('document-text-find').value : '';
+  const search = !citedSource && documentPreview?.docId === docId ? $('document-text-find').value : '';
   clearDocumentPreview();
-  documentPreview = {docId, page};
+  documentPreview = {docId, page, evidenceVersion, citedSource};
   $('document-text-find').value = search;
   $('document-page-number').textContent = `Trang ${page}`;
   $('document-text-status').textContent = 'Đang tải văn bản…';
   if (!dialog.open) dialog.showModal();
   try {
-    const data = await api(`/documents/${encodeURIComponent(docId)}/text?page=${page}`);
+    const pin = evidenceVersion ? '&extraction_version=' + encodeURIComponent(evidenceVersion) : '';
+    const data = await api(`/documents/${encodeURIComponent(docId)}/text?page=${page}${pin}`);
     if (!isCurrent() || !dialog.open) return;
+    if (evidenceVersion && data.extraction_version !== evidenceVersion) throw Object.assign(new Error('Phiên bản nguồn không khớp.'), {status:404});
     if (data.doc_id !== docId || data.page !== page || !Number.isInteger(data.page_count)
       || data.page_count < page || data.page_count > 100 || !Array.isArray(data.chunks)
       || data.chunks.some(chunk => typeof chunk !== 'string')) {
       throw new Error('Dữ liệu văn bản không hợp lệ.');
     }
-    documentPreview = {docId, page, chunks:data.chunks};
+    const citation = showPdfCitation(data.chunks, citedSource);
+    documentPreview = {docId, page, evidenceVersion, citedSource, citation, chunks:data.chunks};
     $('document-text-title').textContent = data.title || 'Văn bản PDF';
     $('document-page-number').textContent = `Trang ${page} / ${data.page_count}`;
     $('document-text-status').textContent = data.truncated
       ? 'Văn bản dài. Hiển thị tối đa 20.000 ký tự của trang.'
       : data.chunks.length ? 'Các đoạn trích của trang' : 'Trang này không có văn bản trích xuất.';
+    if (citedSource && !citation && data.chunks.length) {
+      $('document-text-status').append(' · Chưa khớp nguyên văn đoạn trích trên trang này.');
+    }
     $('document-text-find-tools').classList.toggle('hidden', !data.chunks.length);
     renderDocumentText();
     $('previous-document-page').disabled = page <= 1;
@@ -354,15 +506,15 @@ $('document-text-dialog').addEventListener('close', () => {
     clearDocumentPreview();
   }
 });
-$('previous-document-page').onclick = () => openDocumentText(documentPreview.docId, documentPreview.page - 1);
-$('next-document-page').onclick = () => openDocumentText(documentPreview.docId, documentPreview.page + 1);
-$('retry-document-text').onclick = () => openDocumentText(documentPreview.docId, documentPreview.page);
+$('previous-document-page').onclick = () => openDocumentText(documentPreview.docId, documentPreview.page - 1, documentPreview.evidenceVersion);
+$('next-document-page').onclick = () => openDocumentText(documentPreview.docId, documentPreview.page + 1, documentPreview.evidenceVersion);
+$('retry-document-text').onclick = () => openDocumentText(documentPreview.docId, documentPreview.page, documentPreview.evidenceVersion, documentPreview.citedSource);
 $('jump-document-page').onsubmit = event => {
   event.preventDefault();
   const input = $('document-page-input');
   const page = input.valueAsNumber;
   if (!documentPreview?.chunks || !input.reportValidity() || page === documentPreview.page) return;
-  openDocumentText(documentPreview.docId, page);
+  openDocumentText(documentPreview.docId, page, documentPreview.evidenceVersion);
 };
 $('copy-document-page').onclick = async () => {
   const preview = documentPreview;
@@ -393,7 +545,7 @@ async function trackDocument(docId) {
   const status = $('upload-status');
   status.textContent = 'Đã gửi xử lý. Đang kiểm tra trạng thái PDF…';
   try {
-    await loadDocs();
+    try { await loadDocs(); } catch { /* Status polling can still succeed. */ }
     const doc = await pollDocument(api, docId, {
       isCurrent,
       onStatus: item => {
@@ -404,16 +556,18 @@ async function trackDocument(docId) {
     if (doc?.status === 'processed') status.textContent = 'PDF đã sẵn sàng. Chọn Hỏi từ PDF này trong thư viện.';
     else if (doc?.status === 'failed') status.textContent = pdfErrorText[doc.error_code] || 'PDF chưa xử lý được. Kiểm tra lỗi trong thư viện.';
     else if (doc?.status !== 'deleted') status.textContent = 'PDF vẫn đang xử lý. Dùng Làm mới để kiểm tra tiếp.';
-    await loadDocs();
+    try { await loadDocs(); } catch { /* Keep the confirmed PDF status visible. */ }
   } catch (error) {
     if (!isCurrent()) return;
     status.textContent = 'Đã gửi xử lý. Hãy làm mới thư viện để kiểm tra trạng thái.';
     throw error;
   }
 }
-async function download(docId, isCurrent = () => true) {
-  const data = await api(`/documents/${encodeURIComponent(docId)}/download`);
+async function download(docId, isCurrent = () => true, evidenceVersion = null) {
+  const pin = evidenceVersion ? '?source_version=' + encodeURIComponent(evidenceVersion) : '';
+  const data = await api(`/documents/${encodeURIComponent(docId)}/download${pin}`);
   if (!isCurrent()) return;
+  if (evidenceVersion && data.source_version !== evidenceVersion) throw Object.assign(new Error('Phiên bản nguồn không khớp.'), {status:404});
   const url = new URL(data.download_url);
   if (url.protocol !== 'https:') throw new Error('Đường dẫn tải không hợp lệ.');
   const anchor = node('a');
@@ -437,7 +591,8 @@ function citationValidity(source) {
 }
 
 function answerScopeLabel(result) {
-  if (result.source_policy_id) return result.source_policy_title || result.source_policy_id;
+  if (result.source_policy_id) return (result.source_policy_title || result.source_policy_id) +
+    (result.source_effective_on ? ' · ' + result.source_effective_on + ' (UTC+7)' : '');
   return sourceScopeLabels[result.source_scope] || sourceScopeLabels.all;
 }
 
@@ -456,7 +611,7 @@ function answerWithSourceLabels(result) {
   ].filter(Boolean).join('\n')).join('\n\n');
 }
 
-function renderAnswerParts(parts, sources) {
+function renderAnswerParts(parts, sources, question) {
   const byId = new Map(sources.map(source => [source.source_id, source]));
   const list = node('ul', undefined, 'answer-parts');
   for (const part of parts) {
@@ -467,7 +622,7 @@ function renderAnswerParts(parts, sources) {
     for (const sourceId of part.source_ids) {
       const source = byId.get(sourceId);
       if (!source) continue;
-      const action = button(sourceId, () => openCitation(source), 'secondary');
+      const action = button(sourceId, () => openCitation(source, question), 'secondary');
       action.setAttribute('aria-label', `Xem nguồn ${citationTitle(source)}`);
       links.append(action);
     }
@@ -498,7 +653,7 @@ function downloadAnswer(question, result, sources) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-function compareCitations(sources, returnSource) {
+function compareCitations(sources, question, returnSource) {
   const dialog = $('policy-dialog');
   $('policy-dialog-title').textContent = 'Đối chiếu nguồn tham khảo';
   const cards = sources.map(source => {
@@ -509,7 +664,7 @@ function compareCitations(sources, returnSource) {
     if (validity) card.append(node('p', validity, 'small muted'));
     card.append(node('blockquote', source.excerpt || 'Đoạn trích chưa có trong lịch sử này.', 'citation-excerpt'));
     if (source.doc_id || source.policy_id) {
-      const action = button('Mở nguồn', () => openCitation(source, () => compareCitations(sources, source)), 'secondary');
+      const action = button('Mở nguồn', () => openCitation(source, question, () => compareCitations(sources, question, source)), 'secondary');
       action.setAttribute('aria-label', 'Mở nguồn ' + citationTitle(source));
       card.append(action);
     }
@@ -520,7 +675,7 @@ function compareCitations(sources, returnSource) {
   if (returnSource) cards[sources.indexOf(returnSource)]?.querySelector('button')?.focus();
 }
 
-async function openCitation(source, back) {
+async function openCitation(source, question, back) {
   const dialog = $('policy-dialog');
   const content = $('policy-dialog-content');
   const current = node('section');
@@ -538,12 +693,24 @@ async function openCitation(source, back) {
   const epoch = sessionEpoch;
   const isCurrent = () => epoch === sessionEpoch && dialog.open && content.contains(current);
   if (source.doc_id) {
+    const citedSource = {excerpt:source.excerpt, question};
+    if (source.local_read && !source.document_extraction_version) {
+      current.append(button('Mở trang PDF hiện tại', () => {
+        dialog.close();
+        return openDocumentText(source.doc_id, source.page, null, citedSource);
+      }, 'secondary'));
+      return;
+    }
+    if (!source.document_source_version && !source.document_extraction_version) {
+      current.append(node('p', 'Lịch sử này không ghi phiên bản PDF. Đoạn trích đã lưu vẫn hiển thị.', 'small muted'));
+      return;
+    }
     const status = node('p', '', 'small muted');
     status.setAttribute('role', 'status');
     const action = button('Tải PDF gốc', async () => {
       status.textContent = 'Đang lấy liên kết tải PDF…';
       try {
-        await download(source.doc_id, isCurrent);
+        await download(source.doc_id, isCurrent, source.document_source_version);
         if (isCurrent()) status.textContent = 'Đã mở liên kết tải PDF.';
       } catch (error) {
         if (!isCurrent()) return;
@@ -552,29 +719,45 @@ async function openCitation(source, back) {
           : 'Chưa tải được PDF. Bạn có thể thử lại.';
       }
     }, 'secondary');
-    const page = Number.isInteger(source.page) && source.page >= 1 && source.page <= 100 ? source.page : 1;
-    current.append(button('Xem văn bản trang', () => {
-      dialog.close();
-      return openDocumentText(source.doc_id, page);
-    }, 'secondary'), action, status);
+    if (source.document_extraction_version && Number.isInteger(source.page) && source.page >= 1 && source.page <= 100) {
+      current.append(button('Xem văn bản trang', () => {
+        dialog.close();
+        return openDocumentText(source.doc_id, source.page, source.document_extraction_version, citedSource);
+      }, 'secondary'));
+    }
+    if (source.document_source_version) current.append(action);
+    current.append(status);
     return;
   }
   if (!source.policy_id) return;
 
-  const status = node('p', 'Đang tải chính sách hiện hành…', 'small muted');
+  if (source.local_read && (!source.policy_version_id || !source.source_checksum)) {
+    if (!source.source_effective_on) {
+      current.append(button('Mở chính sách hiện tại', () => openLibraryPolicy(source.policy_id), 'secondary'));
+    }
+    return;
+  }
+  if (!source.policy_version_id || !source.source_checksum) {
+    current.append(node('p', 'Lịch sử này không ghi mã phiên bản. Đoạn trích đã lưu vẫn hiển thị.', 'small muted'));
+    return;
+  }
+  const status = node('p', 'Đang tải phiên bản đã trích dẫn…', 'small muted');
   status.setAttribute('role', 'status');
-  current.append(node('h3', 'Chính sách hiện hành'), status);
+  current.append(node('h3', 'Phiên bản đã trích dẫn'), status);
   try {
-    const policy = await api(`/policies/${encodeURIComponent(source.policy_id)}`);
+    const policy = await api(`/policies/${encodeURIComponent(source.policy_id)}?version_id=${encodeURIComponent(source.policy_version_id)}`);
     if (!isCurrent()) return;
-    status.textContent = 'Nội dung công bố hiện tại có thể đã thay đổi kể từ khi trả lời.';
+    if (policy.policy_id !== source.policy_id || policy.version_id !== source.policy_version_id || policy.content_checksum !== source.source_checksum) {
+      status.textContent = 'Không xác minh được phiên bản trích dẫn. Đoạn trích đã lưu vẫn hiển thị.';
+      return;
+    }
+    status.textContent = 'Phiên bản '+policy.version_number;
     showPolicy(policy, current);
-    current.append(button('Hỏi từ chính sách này', () => askFromPolicy(policy), 'secondary'));
   } catch (error) {
     if (!isCurrent()) return;
-    status.textContent = error.status === 404
-      ? 'Chính sách hiện không còn được công bố hoặc đã hết hiệu lực.'
-      : 'Chưa tải được chính sách hiện hành. Mở lại nguồn để thử lại.';
+    status.textContent = [403,404,410].includes(error.status)
+      ? 'Phiên bản trích dẫn không còn truy cập được. Đoạn trích đã lưu vẫn hiển thị.'
+      : 'Chưa tải được phiên bản trích dẫn. Mở lại nguồn để thử lại.';
   }
 }
 function renderAnswer(question, result, target = $('answer-area'), inHistory = false, submitted = null) {
@@ -584,23 +767,26 @@ function renderAnswer(question, result, target = $('answer-area'), inHistory = f
   const parts = result.answer_parts;
   const sources = result.citations || [];
   const label = result.grounded
-    ? parts?.some(part => part.status === 'missing') ? 'Có nguồn cho một phần câu hỏi' : 'Có nguồn tham khảo'
+    ? result.local_answer ? 'Trích từ nguồn' : parts?.some(part => part.status === 'missing') ? 'Có nguồn cho một phần câu hỏi' : 'Có nguồn tham khảo'
     : 'Chưa đủ thông tin';
-  target.append(node('div', label, 'answer-label'),
-    parts?.length ? renderAnswerParts(parts, sources) : node('p', result.answer, 'answer-text'),
+  target.append(node('div', result.model_id ? 'AI · ' + label : label, 'answer-label'),
+    parts?.length ? renderAnswerParts(parts, sources, question) : node('p', result.answer, 'answer-text'),
     node('small', 'Nguồn: ' + answerScopeLabel(result), 'small muted'));
+  if (result.partial_sources) {
+    target.append(node('p', 'Mới đọc được một phần nguồn. Chọn ít tài liệu hơn để tra cứu kỹ hơn.', 'small muted'));
+  }
   if (sources.length) {
     const references = node('section', undefined, 'answer-references');
     references.append(node('h3', `Đoạn trích tham khảo (${sources.length})`));
     for (const source of sources) {
-      const card = button('', () => openCitation(source), 'citation-card');
+      const card = button('', () => openCitation(source, question), 'citation-card');
       card.append(node('strong', citationTitle(source)), node('span', '↗', 'citation-arrow'));
       card.lastElementChild.setAttribute('aria-hidden', 'true');
       references.append(card);
     }
     target.append(references);
   }
-  renderFeedback(result,target);
+  if (!result.local_answer) renderFeedback(result,target);
   const actions = node('div', undefined, 'answer-actions');
   if (submitted) actions.append(button('Sửa câu hỏi', () => {
     const field = $('question');
@@ -615,7 +801,7 @@ function renderAnswer(question, result, target = $('answer-area'), inHistory = f
     field.focus();
   }, 'secondary'));
   if (result.conversation_id) actions.append(button('Hỏi tiếp', () => startFollowup(question, result), 'secondary'));
-  if (sources.length > 1) actions.append(button(`Đối chiếu ${sources.length} nguồn`, () => compareCitations(sources), 'secondary'));
+  if (sources.length > 1) actions.append(button(`Đối chiếu ${sources.length} nguồn`, () => compareCitations(sources, question), 'secondary'));
   actions.append(button('Sao chép câu trả lời', async () => {
     if (!navigator.clipboard?.writeText) throw new Error('Trình duyệt chưa cấp quyền sao chép. Bạn có thể chọn và sao chép văn bản.');
     const epoch = sessionEpoch;
@@ -723,6 +909,39 @@ async function openLibraryPolicy(id) {
     panel.replaceChildren();
     showPolicy(policy, panel);
     panel.append(policyActions(policy, false), button('Hỏi từ chính sách này', () => askFromPolicy(policy), 'secondary'));
+    const dateForm=node('form',undefined,'actions');
+    const dateLabel=node('label','Tra phiên bản theo ngày hiệu lực (UTC+7)');
+    const day=node('input');
+    day.type='date';
+    day.required=true;
+    dateLabel.append(day);
+    const find=node('button','Tra theo ngày','secondary');
+    find.type='submit';
+    const historical=node('section');
+    const historicalStatus=node('p','','small muted');
+    historicalStatus.setAttribute('role','status');
+    dateForm.append(dateLabel,find);
+    panel.append(dateForm,historicalStatus,historical);
+    dateForm.addEventListener('submit',event=>{
+      event.preventDefault();
+      guard(find,async()=>{
+        const effectiveOn=day.value;
+        if(!effectiveOn)return;
+        historical.replaceChildren();
+        historicalStatus.textContent='Đang tra phiên bản…';
+        try{
+          const exact=await api('/policies/'+encodeURIComponent(id)+'?effective_on='+encodeURIComponent(effectiveOn));
+          if(!isCurrent()||!dialog.open||!content.contains(panel))return;
+          if(exact.policy_id!==id||!exact.version_id)throw new Error('Thiếu phiên bản.');
+          historicalStatus.textContent='Phiên bản '+exact.version_number;
+          showPolicy(exact,historical);
+          historical.append(button('Hỏi theo ngày này',()=>askFromPolicy(exact,effectiveOn),'secondary'));
+        }catch(error){
+          if(!isCurrent()||!dialog.open||!content.contains(panel))return;
+          historicalStatus.textContent=error.status===404?'Không có phiên bản được công bố phù hợp ngày này.':'Không tra được phiên bản. Kiểm tra ngày và thử lại.';
+        }
+      });
+    });
   } catch (error) {
     if (!isCurrent() || !dialog.open || !content.contains(panel)) return;
     panel.replaceChildren(node('p', error.status === 404
@@ -834,13 +1053,19 @@ async function loadHistory(more = false) {
     result = await api(`/conversations${more ? `?next_token=${encodeURIComponent(state.historyToken)}` : ''}`);
   } catch (error) {
     if (!isCurrent()) return;
-    applyHistoryFilters();
-    throw error;
+    if (more || !state.localAnswers.length) {
+      applyHistoryFilters();
+      throw error;
+    }
+    result = {conversations:[], next_token:null};
+    notify('Chưa tải được lịch sử trên dịch vụ. Các câu trả lời trong phiên này vẫn hiển thị.', true);
   }
   if (!isCurrent()) return;
   if (!more) list.replaceChildren();
   const existing = new Set([...list.querySelectorAll('[data-conversation-id]')].map(card => card.dataset.conversationId));
-  for (const item of result.conversations) {
+  const items = more ? result.conversations
+    : [...state.localAnswers, ...result.conversations].sort((a,b) => Date.parse(b.created_at) - Date.parse(a.created_at));
+  for (const item of items) {
     if (existing.has(item.conversation_id)) continue;
     const card = node('details', undefined, 'history-card');
     card.dataset.conversationId = item.conversation_id;
@@ -859,7 +1084,11 @@ async function loadHistory(more = false) {
       button('Dùng lại câu hỏi', () => putQuestionInComposer(item.question), 'secondary'),
       button('Xóa cuộc hỏi đáp', async () => {
         if (!confirm('Xóa cuộc hỏi đáp này?')) return;
-        await api(`/conversations/${encodeURIComponent(item.conversation_id)}`, {method:'DELETE'});
+        if (item.local_answer) {
+          state.localAnswers = state.localAnswers.filter(saved => saved.conversation_id !== item.conversation_id);
+        } else {
+          await api(`/conversations/${encodeURIComponent(item.conversation_id)}`, {method:'DELETE'});
+        }
         if (followupContext?.conversationId === item.conversation_id) setFollowupContext(null);
         for (const row of list.querySelectorAll('[data-conversation-id]')) {
           if (row.dataset.conversationId === item.conversation_id) row.remove();
@@ -876,22 +1105,115 @@ async function loadHistory(more = false) {
   applyHistoryFilters();
 }
 
-async function loadAudit(more=false){const isCurrent=latestTasks.begin('audit');const result=await api(`/admin/audit${more&&state.auditToken?`?next_token=${encodeURIComponent(state.auditToken)}`:''}`);if(!isCurrent())return;if(!more)$('audit-list').replaceChildren();for(const item of result.events){const action=({'policy.put':'Công bố chính sách','policy.draft':'Lưu bản nháp','policy.restore_previous':'Khôi phục bản trước thành bản nháp','policy.publish':'Công bố chính sách','policy.archive':'Ngừng công bố','policy.archive.demo':'Ngừng công bố DEMO','policy.discard_draft':'Bỏ bản nháp','policy.delete':'Xóa chính sách','shop.save_draft':'Lưu nháp thông tin shop','shop.publish':'Công bố thông tin shop','shop.unpublish':'Ngừng công bố thông tin shop','shop.discard_draft':'Bỏ nháp thông tin shop','ticket.update':'Cập nhật hỗ trợ','ticket.delete':'Xóa yêu cầu hỗ trợ'})[item.action]||item.action;const row=node('div',`${action} · ${item.resource}`,'audit-event');row.append(node('small',`${new Date(item.event_id.split('#')[0]).toLocaleString('vi-VN')} · ${item.actor}`));$('audit-list').append(row);}state.auditToken=result.next_token;$('more-audit').classList.toggle('hidden',!state.auditToken);}
-async function loadAdmin(){needApi();const result=await api('/admin/overview');$('usage-overview').replaceChildren();for(const [title,value,caption]of[['Lượt tải tháng này',result.usage.upload,`/ ${result.limits.uploads} lượt`],['Câu hỏi tháng này',result.usage.question,`/ ${result.limits.questions} lượt`],['Yêu cầu hỗ trợ tháng này',result.usage.ticket??0,`/ ${result.limits.tickets??200} lượt`],['Lượt gọi dịch vụ tháng này',result.usage.request??0,`/ ${result.limits.requests??100000} lượt`],['Dịch vụ AI',result.model_configured?'Đã cấu hình':'Chưa cấu hình',result.month]]){const card=node('div',undefined,'usage-card');card.append(node('span',title),node('strong',String(value)),node('span',caption));$('usage-overview').append(card);}await Promise.all([loadAudit(),loadAdminPolicies(),loadTicketQueue(),loadShopEditor(),loadQuality()]);}
+async function loadAudit(more=false){if(!can('audit.read'))return;const isCurrent=latestTasks.begin('audit');const result=await api(`/admin/audit${more&&state.auditToken?`?next_token=${encodeURIComponent(state.auditToken)}`:''}`);if(!isCurrent())return;if(!more)$('audit-list').replaceChildren();for(const item of result.events){const action=({'policy.put':'Công bố chính sách','policy.draft':'Lưu bản nháp','policy.restore_previous':'Khôi phục bản trước thành bản nháp','policy.publish':'Công bố chính sách','policy.archive':'Ngừng công bố','policy.archive.demo':'Ngừng công bố DEMO','policy.discard_draft':'Bỏ bản nháp','policy.delete':'Xóa chính sách','shop.save_draft':'Lưu nháp thông tin shop','shop.publish':'Công bố thông tin shop','shop.unpublish':'Ngừng công bố thông tin shop','shop.discard_draft':'Bỏ nháp thông tin shop','ticket.update':'Cập nhật hỗ trợ','ticket.delete':'Xóa yêu cầu hỗ trợ'})[item.action]||item.action;const row=node('div',`${action} · ${item.resource}`,'audit-event');row.append(node('small',`${new Date(item.event_id.split('#')[0]).toLocaleString('vi-VN')} · ${item.actor}`));$('audit-list').append(row);}state.auditToken=result.next_token;$('more-audit').classList.toggle('hidden',!state.auditToken);}
+async function loadUsageOverview(){
+  const isCurrent=latestTasks.begin('overview');
+  const result=await api('/admin/overview');if(!isCurrent())return;$('usage-overview').replaceChildren();for(const [title,value,caption]of[['Lượt tải tháng này',result.usage.upload,`/ ${result.limits.uploads} lượt`],['Câu hỏi tháng này',result.usage.question,`/ ${result.limits.questions} lượt`],['Yêu cầu hỗ trợ tháng này',result.usage.ticket??0,`/ ${result.limits.tickets??200} lượt`],['Lượt gọi dịch vụ tháng này',result.usage.request??0,`/ ${result.limits.requests??100000} lượt`],['Dịch vụ AI',result.model_configured?'Đã cấu hình':'Chưa cấu hình',result.month]]){const card=node('div',undefined,'usage-card');card.append(node('span',title),node('strong',String(value)),node('span',caption));$('usage-overview').append(card);}
+}
+async function loadIntelligence(){
+  if(!canReadIntelligence())return;
+  const isCurrent=latestTasks.begin('intelligence');
+  intelligence.loading();
+  try{
+    const result=await api('/admin/dashboard?days='+intelligence.days());
+    if(isCurrent())intelligence.render(result);
+  }catch{
+    if(isCurrent())intelligence.failed();
+  }
+}
+async function loadAdmin(){
+  needApi();
+  const loaders={overview:loadUsageOverview, policies:loadAdminPolicies, support:loadTicketQueue,
+    shop:loadShopEditor, quality:loadQuality, audit:loadAudit, analysis:()=>analysisWorkspace.loadHistory(),
+    compliance:()=>complianceWorkspace.load()};
+  await Promise.all([...adminViews().map(view=>loaders[view]()),loadIntelligence()]);
+}
 
 function renderPolicyEditorStatus(){
   const r=policyEditor.record, busy=policyEditor.busy,dirty=policyEditor.dirty;
-  $('admin-policy-fields').disabled=busy;$('new-policy').disabled=busy;
-  $('admin-policy-form').elements.policy_id.readOnly=Boolean(r);
+  const edit=can('policy.edit')&&r?.publication_state!=='deleted', publish=can('policy.publish');
+  $('admin-policy-fields').disabled=busy;$('new-policy').disabled=busy||!can('policy.edit');
+  $('admin-policy-fields').querySelectorAll('input,textarea').forEach(field=>{field.readOnly=!edit;});
+  $('save-policy-draft').disabled=busy||!edit;
   $('policy-editor-heading').textContent=r?`Chỉnh sửa ${r.policy_id}`:'Soạn chính sách mới';
   $('policy-editor-badge').textContent=r?(policyStates[r.publication_state]||'Chưa công bố'):'Bản nháp';
   $('policy-editor-status').textContent=busy?'Đang xử lý…':dirty?'Có thay đổi chưa lưu. Lưu bản nháp để có thể công bố.':r?.draft?(r.publication_state==='published'?'Có bản nháp riêng. Thời hạn bản đã công bố được giữ nguyên.':'Bản nháp đã lưu. Xem lại nội dung trước khi công bố.'):r?.publication_state==='published'?`Bản đã công bố: ${validityStates[r.validity_state||'active']}. Mọi chỉnh sửa được lưu riêng thành bản nháp.`:r?'Chính sách chưa được dùng để trả lời khách hàng.':'Lưu bản nháp trước khi xem lại và công bố.';
-  $('publish-policy').disabled=busy||dirty||!r||(!r.draft&&!(r.publication_state==='archived'&&r.current));
-  $('publish-policy').textContent=r?.publication_state==='archived'&&!r.draft?'Công bố lại bản đã lưu':'Công bố bản nháp';
-  $('archive-policy').disabled=busy||dirty||r?.publication_state!=='published';
-  $('discard-policy-draft').disabled=busy||dirty||!r?.draft;
-  reviewPolicy.disabled=busy||dirty||!r?.draft;
-  restorePolicy.disabled=busy||dirty||Boolean(r?.draft)||!r?.previous_publication?.snapshot;
+  $('admin-policy-form').elements.policy_id.readOnly=!edit||Boolean(r);
+  $('publish-policy').disabled=!publish||busy||dirty||r?.draft_state!=='approved';
+  $('publish-policy').textContent='Công bố bản đã duyệt';
+  $('archive-policy').disabled=!publish||busy||dirty||r?.publication_state!=='published';
+  $('discard-policy-draft').disabled=!edit||busy||dirty||!r?.draft;
+  reviewPolicy.disabled=!can('policy.review')||busy||dirty||!r?.draft;
+  restorePolicy.disabled=!edit||busy||dirty||Boolean(r?.draft)||!r?.previous_publication?.snapshot;
+  const reviewState=r?.draft_state||(r?.draft?'draft':null);
+  reviewLabel.textContent=({draft:'Bản nháp',in_review:'Chờ duyệt',approved:'Đã duyệt'})[reviewState]||'';
+  submitReview.disabled=!edit||busy||dirty||reviewState!=='draft';
+  approveDraft.disabled=rejectDraft.disabled=!can('policy.approve')||busy||dirty||reviewState!=='in_review';
+  versionHistory.disabled=!can('policy.read')||!r||busy;
+}
+async function reviewTransition(action, message) {
+  const record=await policyEditor.transition(action);
+  fillPolicyEditor(record);
+  notify(message);
+  await Promise.all([loadAdminPolicies(),loadAudit()]);
+}
+const reviewLabel=node('span',undefined,'policy-badge');
+const submitReview=button('Gửi duyệt',()=>reviewTransition('submit_review','Đã gửi bản nháp để duyệt.'),'secondary');
+const approveDraft=button('Duyệt bản nháp',()=>reviewTransition('approve','Đã duyệt phiên bản nháp.'),'secondary');
+const rejectDraft=button('Trả lại bản nháp',()=>reviewTransition('reject_review','Đã trả lại bản nháp để chỉnh sửa.'),'secondary');
+const versionHistory=button('Lịch sử phiên bản',openVersionHistory,'secondary');
+const reviewActions=node('div',undefined,'actions');
+reviewActions.append(reviewLabel,submitReview,approveDraft,rejectDraft,versionHistory);
+$('admin-policy-fields').append(reviewActions);
+
+async function openVersionHistory(){
+  const record=policyEditor.record;
+  if(!record)return;
+  const dialog=$('policy-dialog');
+  const area=node('section'), list=node('div'), display=node('div',undefined,'form-grid');
+  const status=node('p','Đang tải lịch sử phiên bản…','small muted');
+  status.setAttribute('role','status');
+  area.append(status,list,display);
+  const content=$('policy-dialog-content');
+  content.replaceChildren(area);
+  $('policy-dialog-title').textContent='Phiên bản · '+record.policy_id;
+  if(!dialog.open)dialog.showModal();
+  const epoch=sessionEpoch;
+  const isCurrent=()=>epoch===sessionEpoch&&dialog.open&&content.contains(area);
+  const url='/admin/policies/'+encodeURIComponent(record.policy_id);
+  const pick=async(entry)=>{
+    const current=latestTasks.begin('policy-version-preview');
+    display.replaceChildren();
+    const version=await api(url+'?version_id='+encodeURIComponent(entry.version_id));
+    if(!isCurrent()||!current())return;
+    if(version.policy_id!==record.policy_id||version.version_id!==entry.version_id||version.content_checksum!==entry.content_checksum){
+      throw new Error('Phản hồi không khớp phiên bản đã chọn.');
+    }
+    const show=(title,policy)=>{
+      const panel=node('section');
+      panel.append(node('h3',title));
+      showPolicy(policy,panel);
+      display.append(panel);
+    };
+    show('Phiên bản '+version.version_number,version);
+    if(record.current&&record.current_version_id!==version.version_id){
+      show('Bản hiện tại', {...record.current,policy_id:record.policy_id});
+    }
+  };
+  const more=async(token)=>{
+    const result=await api(url+'?history=true'+(token?'&next_token='+encodeURIComponent(token):''));
+    if(!isCurrent())return;
+    status.textContent=result.versions.length||list.children.length?'Chọn bản để đọc và đối chiếu.':'Chưa có bản công bố.';
+    for(const entry of result.versions){
+      list.append(button('Bản '+entry.version_number+' · '+(policyStates[entry.publication_state]||'')+' · '+(entry.title||entry.policy_id),
+        ()=>pick(entry),'secondary'));
+    }
+    if(result.next_token){
+      const next=button('Xem thêm phiên bản',async()=>{await more(result.next_token);next.remove();},'secondary');
+      list.append(next);
+    }
+  };
+  try{await more();}catch(error){if(isCurrent()){status.textContent='Chưa tải được lịch sử phiên bản.';throw error;}}
 }
 const conflictReview = node('section', undefined, 'editor-card hidden');
 const conflictResults = node('div');
@@ -955,6 +1277,40 @@ conflictReview.append(node('h2', 'Rà soát xung đột'), node('p',
   reviewPolicy, conflictStatus, conflictResults);
 $('admin-policy-form').after(conflictReview);
 
+const findingsReview=createConflictReview({
+  node,button,can,request:(path,options)=>api(path,options),
+  createCase:reference=>complianceWorkspace.create(reference),
+  openSource:async reference=>{
+    const dialog=$('policy-dialog');
+    const content=$('policy-dialog-content');
+    const status=node('p','Đang mở phiên bản đối chiếu…','small muted');
+    content.replaceChildren(status);
+    $('policy-dialog-title').textContent='Chứng cứ đối chiếu';
+    if(!dialog.open)dialog.showModal();
+    const current=latestTasks.begin('conflict-evidence');
+    try{
+      const source=await api('/admin/policies/'+encodeURIComponent(reference.policy_id)+'?version_id='+encodeURIComponent(reference.version_id));
+      if(!current()||!dialog.open||!content.contains(status))return;
+      if(source.policy_id!==reference.policy_id||source.version_id!==reference.version_id||source.content_checksum!==reference.checksum){
+        status.textContent='Không xác minh được phiên bản đối chiếu.';
+        return;
+      }
+      status.textContent='Dòng '+reference.line+' trong phiên bản '+reference.version_id;
+      showPolicy(source,content);
+    }catch{
+      if(current()&&content.contains(status))status.textContent='Phiên bản đối chiếu hiện không truy cập được.';
+    }
+  },
+});
+conflictReview.after(findingsReview.root);
+const analyzeDraft=button('Phân tích bản nháp này',()=>{
+  const record=policyEditor.record;
+  if(!can('analysis.run')||!record?.draft_version_id)return;
+  adminSection('analysis',true);
+  analysisWorkspace.prepare(record.policy_id,record.draft_version_id);
+},'secondary hidden');
+findingsReview.root.after(analyzeDraft);
+
 const previousPolicy = node('details', undefined, 'policy-card hidden');
 const previousPolicyContent = node('div');
 const restorePolicy = button('Khôi phục thành bản nháp', async () => {
@@ -1005,6 +1361,8 @@ function fillPolicyEditor(record){
   conflictReview.classList.toggle('hidden', !record?.draft);
   conflictStatus.textContent = '';
   conflictResults.replaceChildren();
+  findingsReview.reset(record);
+  analyzeDraft.classList.toggle('hidden',!record?.draft_version_id||!can('analysis.run'));
   renderPreviousPolicy(record);renderPolicyEditorStatus();renderPolicyValidityPreview();
 }
 async function loadAdminPolicies(more=false){
@@ -1050,10 +1408,15 @@ function shopMissingFields(profile) {
 
 function renderShopControls(){
   const busy=shopEditor.busy,r=shopEditor.record;
+  const edit=can('shop.edit'),publish=can('shop.publish');
   const missing = shopMissingFields(r?.draft);
   shopReadiness.textContent = missing.length ? `Bản nháp cần bổ sung: ${missing.join(', ')}.` : '';
   $('shop-fields').disabled=busy||!shopEditor.loaded;$('reload-shop').disabled=busy;
-  $('publish-shop').disabled=busy||shopEditor.dirty||!r?.draft||Boolean(missing.length);$('unpublish-shop').disabled=busy||shopEditor.dirty||!r?.current;$('discard-shop').disabled=busy||shopEditor.dirty||!r?.draft;
+  $('shop-mode').disabled=!edit;
+  for(const key of Object.keys(shopFields))$('shop-'+key).readOnly=!edit;
+  $('shop-confirm').disabled=!publish;
+  $('save-shop').disabled=!edit;
+  $('publish-shop').disabled=!publish||busy||shopEditor.dirty||!r?.draft||Boolean(missing.length);$('unpublish-shop').disabled=!publish||busy||shopEditor.dirty||!r?.current;$('discard-shop').disabled=!edit||busy||shopEditor.dirty||!r?.draft;
   $('shop-editor-status').textContent=busy?'Đang tải / cập nhật…':!shopEditor.loaded?'Chưa tải thông tin shop.':shopEditor.dirty?'Có thay đổi chưa lưu.':r?.draft?'Bản nháp đã lưu; khách vẫn thấy nội dung công bố trước đó.':r?.current?'Thông tin đang được công bố.':'Chưa có thông tin shop được công bố.';
 }
 function readShopForm(){const raw={mode:$('shop-mode').value};for(const key of Object.keys(shopFields))raw[key]=$('shop-'+key).value;return raw;}
@@ -1305,15 +1668,18 @@ async function loadTicketQueue(more=false){
   $('more-admin-tickets').classList.toggle('hidden', !adminTicketToken);
   renderAdminQueue();
 }
-async function refreshSupportLists(){await Promise.all([loadTickets(),...(groups().includes('administrators')?[loadTicketQueue(),loadAudit()]:[])]);}
+async function refreshSupportLists(){
+  await Promise.all([loadTickets(),can('support.read')&&loadTicketQueue(),loadAudit()]);
+}
 
 function adminSection(key,focus=false){
-  const tabs=[...document.querySelectorAll('.admin-tabs [role="tab"]')];if(!tabs.some(t=>t.dataset.adminTarget===key))return;
+  const tabs=[...document.querySelectorAll('.admin-tabs [role="tab"]')];
+  if(key&&!can(adminPermissions[key]))return;
   for(const tab of tabs){const active=tab.dataset.adminTarget===key;tab.setAttribute('aria-selected',String(active));tab.tabIndex=active?0:-1;if(active&&focus)tab.focus();}
   document.querySelectorAll('[data-admin-panel]').forEach(panel=>panel.classList.toggle('hidden',panel.dataset.adminPanel!==key));
 }
 document.addEventListener('click',event=>{const target=event.target.closest('[data-admin-target]');if(target)adminSection(target.dataset.adminTarget,target.getAttribute('role')!=='tab');});
-document.querySelector('.admin-tabs').addEventListener('keydown',event=>{const tabs=[...document.querySelectorAll('.admin-tabs [role="tab"]')],i=tabs.indexOf(event.target);if(i<0||!['ArrowRight','ArrowLeft','Home','End'].includes(event.key))return;event.preventDefault();const next=event.key==='Home'?0:event.key==='End'?tabs.length-1:(i+(event.key==='ArrowRight'?1:-1)+tabs.length)%tabs.length;adminSection(tabs[next].dataset.adminTarget,true);});
+document.querySelector('.admin-tabs').addEventListener('keydown',event=>{const tabs=[...document.querySelectorAll('.admin-tabs [role="tab"]:not(.hidden)')],i=tabs.indexOf(event.target);if(i<0||!['ArrowRight','ArrowLeft','Home','End'].includes(event.key))return;event.preventDefault();const next=event.key==='Home'?0:event.key==='End'?tabs.length-1:(i+(event.key==='ArrowRight'?1:-1)+tabs.length)%tabs.length;adminSection(tabs[next].dataset.adminTarget,true);});
 $('guest-signin').onclick=()=>$('auth-button').click();
 $('close-policy-dialog').onclick=()=>$('policy-dialog').close();
 document.addEventListener('click',event=>{const nav=event.target.closest('[data-view]');if(nav)guard(nav,()=>navigate(nav.dataset.view,{focus:true}));const suggestion=event.target.closest('[data-question]');if(suggestion){if(!state.user){notify('Đăng nhập để đặt câu hỏi và xem nguồn trả lời.',true);$('auth-button').focus();return;}guard(suggestion, () => putQuestionInComposer(suggestion.dataset.question));}});
@@ -1339,6 +1705,10 @@ $('question').addEventListener('keydown', event => {
   event.preventDefault();
   if (state.user && !$('ask-button').disabled && $('question').value.trim()) $('question-form').requestSubmit();
 });
+$('answer-source-only').addEventListener('change', event => {
+  if (!event.target.checked && followupContext?.local) setFollowupContext(null);
+  $('answer-mode-note').classList.toggle('hidden', !event.target.checked);
+});
 $('question-form').addEventListener('submit',event=>{event.preventDefault();guard($('ask-button'),async()=>{
   needApi();const submittedDraft=$('question').value;const question=submittedDraft.trim();if(!question)return;
   const submittedPolicy = pinnedPolicy;
@@ -1346,13 +1716,48 @@ $('question-form').addEventListener('submit',event=>{event.preventDefault();guar
   const composerDocuments = [...state.selected];
   const payload = questionPayload(question, composerDocuments, submittedPolicy ? 'policies' : composerScope);
   const epoch = sessionEpoch;
-  if (submittedPolicy) payload.policy_id = submittedPolicy.id;
+  if (submittedPolicy) {
+    payload.policy_id = submittedPolicy.id;
+    if (submittedPolicy.effectiveOn) payload.effective_on = submittedPolicy.effectiveOn;
+  }
   const submittedContext = followupContext;
-  if (submittedContext) payload.context_conversation_id = submittedContext.conversationId;
+  if (submittedContext && !submittedContext.local) payload.context_conversation_id = submittedContext.conversationId;
   $('answer-area').setAttribute('aria-busy','true');$('answer-area').replaceChildren(node('p','Đang tìm nguồn và chuẩn bị câu trả lời…','loading-state'));
   try {
-    const result = await api('/ask', {method:'POST', body:payload});
+    const readSources = async () => {
+      if (!can('answers.ask')) throw Object.assign(new Error('Tài khoản chưa có quyền hỏi đáp.'), {status:403});
+      const sessionApi = (path) => {
+        if (epoch !== sessionEpoch) throw Object.assign(new Error('Phiên đăng nhập đã thay đổi.'), {status:401});
+        return api(path);
+      };
+      return extractAnswer(sessionApi, payload, {recentDocuments:state.docs, previousQuestion:submittedContext?.question});
+    };
+    let result;
+    if ($('answer-source-only').checked || state.profile?.ai_available === false || submittedContext?.local) {
+      result = await readSources();
+    } else {
+      try {
+        result = await api('/ask', {method:'POST', body:payload});
+      } catch (error) {
+        if (epoch !== sessionEpoch) return;
+        const modelDisabled = ['AI inference is disabled', 'AI model is not configured'].includes(error.message);
+        if (error.status !== 503 || !modelDisabled) throw error;
+        if (state.profile) state.profile.ai_available = false;
+        const sourceOnly = $('answer-source-only');
+        sourceOnly.checked = true;
+        sourceOnly.disabled = true;
+        $('answer-mode-note').classList.remove('hidden');
+        result = await readSources();
+      }
+    }
     if (epoch !== sessionEpoch) return;
+    if (typeof result?.answer !== 'string' || !result.answer.trim()) {
+      throw new Error('Dịch vụ trả về câu trả lời không hợp lệ.');
+    }
+    if (result.local_answer) {
+      result = {...result, question, conversation_id:'local-' + crypto.randomUUID(), created_at:new Date().toISOString()};
+      state.localAnswers = [result, ...state.localAnswers].slice(0, 30);
+    }
     renderAnswer(question, result, $('answer-area'), false, {
       scope: composerScope, documentIds: composerDocuments, policy: submittedPolicy, context: submittedContext,
     });
@@ -1369,7 +1774,7 @@ $('upload-form').addEventListener('submit',event=>{event.preventDefault();guard(
   needApi();const epoch=sessionEpoch,isCurrent=()=>epoch===sessionEpoch;$('upload-status').textContent='Đang tải file…';
   let docId;
   try {
-    docId = await uploadPdf(api, $('pdf-file').files[0]);
+    docId = await uploadPdf(api, $('pdf-file').files[0], fetch, {keepSeparate:keepSeparate.checked});
   } catch (error) {
     if (!isCurrent()) return;
     if (error.uploadedDocId) {
@@ -1384,6 +1789,7 @@ $('upload-form').addEventListener('submit',event=>{event.preventDefault();guard(
   }
   if (!isCurrent()) return;
   $('pdf-file').value = '';
+  keepSeparate.checked=false;
   await trackDocument(docId);
 });});
 $('refresh-documents').onclick=()=>guard($('refresh-documents'),()=>loadDocs());$('more-documents').onclick=()=>guard($('more-documents'),()=>loadDocs(true));$('more-sources').onclick=()=>guard($('more-sources'),()=>loadDocs(true));
@@ -1407,7 +1813,7 @@ $('new-policy').onclick=()=>guard($('new-policy'),()=>{if(policyEditor.dirty&&!c
 $('admin-policy-search').onsubmit=event=>{event.preventDefault();guard(event.submitter,()=>{adminPolicyKeyword=$('admin-policy-keyword').value.trim();return loadAdminPolicies();});};
 $('more-admin-policies').onclick=()=>guard($('more-admin-policies'),()=>loadAdminPolicies(true));
 for(const [id,action,message]of [['publish-policy','publish','Công bố nội dung đã lưu cho tất cả tài khoản?'],['archive-policy','archive','Ngừng công bố chính sách này? Nội dung được giữ lại để có thể công bố lại.'],['discard-policy-draft','discard_draft','Bỏ bản nháp đã lưu? Bản đang công bố được giữ nguyên.']]){
-  $(id).onclick=()=>guard($(id),async()=>{if(!confirm(action==='publish'?`${message}\n${validityText(policyEditor.record?.draft||policyEditor.record?.current||{})}`:message))return;const record=await policyEditor.transition(action);fillPolicyEditor(record);notify(action==='publish'?'Đã công bố chính sách.':action==='archive'?'Đã ngừng công bố. Bạn có thể công bố lại bản đã lưu.':'Đã bỏ bản nháp; bản công bố được giữ nguyên.');await Promise.all([loadAdminPolicies(),loadAudit()]);});
+  $(id).onclick=()=>guard($(id),async()=>{if(!confirm(action==='publish'?`${message}\n${validityText(policyEditor.record?.draft||policyEditor.record?.current||{})}`:message))return;const record=await policyEditor.transition(action);fillPolicyEditor(record);notify(action==='publish'?'Đã công bố chính sách.':action==='archive'?'Đã ngừng công bố. Để công bố lại, hãy chuẩn bị bản nháp và gửi duyệt.':'Đã bỏ bản nháp; bản công bố được giữ nguyên.');await Promise.all([loadAdminPolicies(),loadAudit()]);});
 }
 function hasUnsavedWork(){return Boolean($('question').value.trim()||policyEditor.dirty||shopEditor.dirty||supportUnsaved());}
 window.addEventListener('beforeunload',event=>{if(hasUnsavedWork()){event.preventDefault();event.returnValue='';}});

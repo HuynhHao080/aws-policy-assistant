@@ -1,15 +1,15 @@
 # Public API contract — 2026-10-30
 
-All routes except `GET /health` require Cognito JWT authorization at API Gateway. The application uses the gateway-verified `sub`; supplying a bearer header to a direct Lambda invocation does not establish an identity. Application responses are JSON; errors contain `error` and `message`. Numbers from DynamoDB are serialized as JSON numbers.
+All routes except `GET /health` require Cognito JWT authorization at API Gateway. The application requires the verified `sub` and `token_use=id`. Application responses are JSON with `error` and `message` fields on errors. Invalid identities return 401, and insufficient permissions return 403. See the [role and endpoint matrix](security/authorization.md).
 
 | Method | Path | Result |
 |---|---|---|
 | GET | `/health` | Public Lambda liveness |
-| GET | `/me` | Identity, groups, daily limits and AI configuration flag |
-| GET | `/policies/{policy_id}` | Published shared policy; internal vectors/lowercase fields stripped |
+| GET | `/me` | Identity, groups, effective permissions, daily limits and AI configuration flag |
+| GET | `/policies/{policy_id}` | Current effective published policy. Optional `version_id` or `effective_on` resolves historical evidence. |
 | GET | `/policies?keyword=...&limit=...&next_token=...` | Bounded keyword search, 1–100 result limit, 1,000 evaluated records/request; continuation token |
-| POST | `/documents/upload-session` | Optional `filename`; owned session and a five-minute presigned multipart POST form enforcing PDF content type and 1 byte–10 MiB |
-| POST | `/documents/submit` | Required `doc_id`, `s3_key`; pins the uploaded S3 version and persists pending work |
+| POST | `/documents/upload-session` | Optional `filename` and boolean `keep_separate`; owned session and five-minute presigned POST enforcing PDF content type and 1 byte–10 MiB |
+| POST | `/documents/submit` | Required session `doc_id`, `s3_key`. Returns the canonical `doc_id`, current `status` and `deduplicated:true` when reusing an owned document. |
 | GET | `/documents?limit=...&next_token=...` | Owner-scoped newest-first pages, 1–50 records; deleted/account-job records hidden |
 | GET | `/documents/{doc_id}/status` | Owner-scoped status, title, counts and error code |
 | GET | `/documents/{doc_id}/download` | Five-minute URL for the sealed source version after processing |
@@ -19,15 +19,40 @@ All routes except `GET /health` require Cognito JWT authorization at API Gateway
 | GET | `/conversations?next_token=...` | Owner-scoped history pages of 20 |
 | DELETE | `/conversations/{conversation_id}` | Delete own history entry |
 | POST | `/account/delete` | Required `{ "confirmation": "DELETE" }`; blocks access, queues account/data purge |
-| GET | `/admin/overview` | Administrators only: global monthly counts and limits |
-| GET | `/admin/audit?next_token=...` | Administrators only: audit pages of 30 |
-| GET | `/admin/policies?keyword=...&limit=...&next_token=...` | Administrators only: metadata catalogue, ID/title/category search, 1–50 evaluated records per page; may return an empty page with a continuation token |
-| GET | `/admin/policies/{policy_id}` | Administrators only: current snapshot, separate draft, publication state and opaque revision token; no internal vectors |
-| PATCH | `/admin/policies/{policy_id}` | Administrators only: `action` save_draft/publish/archive/discard_draft, `expected_revision`, and `draft` for save_draft; conditional update and audit transaction |
-| PUT | `/admin/policies/{policy_id}` | Administrators only: legacy direct publication using title/category/content/keywords; existing policy updates require expected_revision; creates embeddings and atomically publishes with audit |
-| DELETE | `/admin/policies/{policy_id}` | Administrators only: atomically delete policy and record audit |
+| GET | `/admin/overview` | `operations.read` grants global monthly counts and limits |
+| GET | `/admin/dashboard?days=7` | `operations.read` and `quality.read` grant aggregate catalogue, PDF, AI usage and operational signals. `days` accepts 7, 14 or 30 calendar days in UTC. |
+| GET | `/admin/audit?next_token=...` | `audit.read` grants audit pages of 30 |
+| GET | `/admin/policies?keyword=...&limit=...&next_token=...` | `policy.read` grants metadata search by ID/title/category, 1–50 evaluated records per page |
+| GET | `/admin/policies/{policy_id}` | `policy.read` grants current snapshot, draft and opaque revision. Pass `history=true` for paged metadata, or `version_id` for exact content. Deadline preview requires `policy.review`. |
+| GET / POST | `/admin/policies/{policy_id}/conflicts` | `policy.conflict.read` grants read and scan for the current saved draft. POST takes its `expected_revision` and optional boolean `classify`. |
+| PATCH | `/admin/policies/{policy_id}/conflicts` | `policy.conflict.review` grants a human decision on a pending finding. Send `finding_id`, result `expected_revision`, `decision` as confirm/dismiss, and `reason` up to 500 characters. |
+| POST | `/admin/analysis` | Start `draft_impact` with `policy_id`, `idempotency_key` (16–80 URL-safe characters), optional `draft_version_id` and optional `classify` (boolean). Returns the persisted execution. |
+| GET | `/admin/analysis?next_token=...` | List up to ten executions owned by the caller, descending by start time. Returns `executions`, `next_token` and `classification_available`. |
+| GET | `/admin/analysis/{execution_id}` | Read current state, revision, timestamps, lease indicator, step summaries, warnings, optional model usage and report reference. |
+| POST | `/admin/analysis/{execution_id}/advance` | Advance one checkpoint using `expected_revision`. Returns the new persisted state. Refresh status on 409 before resuming. |
+| GET | `/admin/analysis/{execution_id}/report` | Retrieve the final evidence and operational assessment for COMPLETED/PARTIAL runs. Earlier states return 409. |
+| POST | `/admin/analysis/{execution_id}/cancel` | Send an empty object to cancel a nonterminal execution. Replays return the current terminal state. |
+| GET | `/admin/compliance/cases?next_token=...` | `compliance.queue`. Paginated shared-policy case summaries, up to 20. |
+| POST | `/admin/compliance/cases` | `compliance.create`. Supply `source:"conflict"`, `policy_id`, `finding_id`, or `source:"analysis"`, `execution_id`, `finding_id` for an owned report. Returns a case deduplicated by the stable finding ID. |
+| GET | `/admin/compliance/cases/{case_id}` | `compliance.read`. Detail, evidence, assignment, decision, tasks, resolution and actor-specific controls. |
+| PATCH | `/admin/compliance/cases/{case_id}` | `compliance.read` plus an action permission. Every action requires `action` and `expected_revision`. |
+| GET | `/admin/compliance/cases/{case_id}/audit?next_token=...` | `compliance.audit` and `audit.read`. Redacted case report and up to 25 ordered events. |
+| GET | `/admin/compliance/operations` | `compliance.operate`. Bounded backlog, coverage, severity, ownership, aging, escalation and retention counts. |
+| GET | `/admin/compliance/cases/{case_id}/operations` | `compliance.operate`. Deadlines, recorded escalations and read-only retention assessment. |
+| POST | `/admin/compliance/cases/{case_id}/operations` | `compliance.reassign`. Supply `reviewer` as the Cognito subject ID to preview eligibility. |
+| PATCH | `/admin/compliance/cases/{case_id}/operations` | Requires `action`, `expected_revision` and the operation permission described below. |
+| GET | `/admin/compliance/cases/{case_id}/operations/history?next_token=...` | `compliance.operate`. Up to 25 evaluated audit events per page, newest first. Rationale visibility depends on action permission. |
+| PATCH | `/admin/policies/{policy_id}` | `policy.edit` grants save/restore/discard and submit for review. `policy.approve` grants approve/return. `policy.publish` grants publish/archive. Pass `expected_revision` on every transition. |
+| PUT | `/admin/policies/{policy_id}` | Direct publication returns 409. Use the draft, approval and publish workflow. |
+| DELETE | `/admin/policies/{policy_id}` | `policy.edit` and `policy.delete` are required. Retires previously published IDs, preserves versions and records audit in the same transaction. |
+
+## Dashboard
+
+The dashboard returns `observed_at`, `window`, `catalogue`, `documents`, `ai`, `health`, `retryable_failed_jobs` and `audit_activity`. It reports a partial catalogue with `catalogue.partial`, and capped job statuses with `documents.partial_statuses`. Dates apply to retained terminal PDF records and eligible audit events. Current backlog and month-level AI metrics use their own scopes. An undefined metric is JSON `null`, while an observed zero is numeric. Audit counts require the additional `audit.read` grant. See the [dashboard definitions](architecture/enterprise-dashboard.md).
 
 ## Documents
+
+Submit hashes the pinned S3 object on the server. Clients must poll the returned `doc_id` and use the original session ID and key when retrying submit. An old duplicate receipt whose target was deleted returns 409. Start a new upload after deletion or terminal failure. Pass `keep_separate:true` when an identical PDF should retain a separate document identity. Document listings and ingestion responses omit digests. See [PDF ingestion](architecture/pdf-ingestion.md).
 
 Presigned uploads use multipart POST, not the former PUT demo flow. Append every returned `upload_fields` field to FormData, then append the file last. Do not attach the Cognito token to S3. Only `quarantine/{doc_id}/document` is client-writable; sealed originals and extraction/vector files are server-controlled.
 
@@ -37,9 +62,9 @@ A different user receives 404 for another user's document or source selection. M
 
 ## Retrieval and history
 
-Generation sees at most five ranked excerpts. Default scope is the 20 newest metadata records belonging to the current owner; explicit source selection accepts up to 10 owned IDs. Each selected document is re-read consistently before S3 access. Shared-policy retrieval is bounded by one DynamoDB scan of up to 1,000 evaluated items and its response-size limit. New policies carry compact multilingual vectors; old sample records are hidden in production until publication.
+Generation sees at most five ranked excerpts. Default scope is the 20 newest metadata records belonging to the current owner; explicit source selection accepts up to 10 owned IDs. Each selected document is re-read consistently before S3 access. Shared-policy retrieval uses bounded lexical ranking over the published catalogue.
 
-Responses include trusted source identifiers, titles, document IDs/pages or policy IDs, and excerpts. Model output must be valid JSON and cite only supplied IDs. No supporting excerpt yields an explicit insufficient-evidence response. Valid IDs prove source membership, not semantic truth: users must verify the answer against the source. Prompt/source text is rendered as plain text in the browser.
+Policy citations include `policy_id`, `policy_version_id`, `source_location`, `source_checksum`, `checksum_scope`, and `retrieved_at`. An authored numbered clause may also include `section_id`. PDF citations include `doc_id`, the real page, and `document_extraction_version` and `document_source_version` where available. PDF text and download endpoints accept the corresponding `extraction_version` or `source_version`; a version mismatch returns 404. Model output cites supplied source IDs. Prompt and source text are rendered as plain text.
 
 History stores the question, answer and citations for 30 days, with eventual TTL cleanup and immediate per-entry deletion. Deleting a PDF does not rewrite prior conversations; delete those entries or the account to remove history containing earlier excerpts.
 
@@ -51,20 +76,22 @@ Submit acknowledges persisted work, not completed OCR. DynamoDB Streams dispatch
 
 New clients should use GET/PATCH, not direct PUT. Create a draft using `{ "action": "save_draft", "expected_revision": null, "draft": { "title": "...", "category": "...", "content": "...", "keywords": [] } }`. A null expected revision is only valid if the ID does not yet exist. Reuse the returned opaque `revision` as `expected_revision` for later PATCH actions. Do not parse or synthesize this token; legacy records may initially return a timestamp.
 
-Saving a draft preserves the full published snapshot, public timestamp and search vectors; draft text is neither customer-visible nor an AI source. Publish takes the saved draft, validates/indexes it and replaces the published snapshot, then removes that draft. Publishing an archived policy without a draft restores its retained snapshot. An already-published policy without a new draft cannot be published again. Archive preserves current/draft content; discard_draft removes only the working draft, leaving a never-published empty record archived. This is not a complete revision-history system.
+Saving a draft preserves the published head, starts a new draft version and resets any approval. Use `submit_review`, `approve` or `reject_review`, and `publish` in sequence. The approver must differ from the draft author. Publication requires approval tied to the exact draft ID and checksum. It atomically creates a snapshot and moves the head. Archive preserves history. Republish an archived policy through a new approved draft.
 
-Every successful mutation rotates the edit token. Missing/stale tokens on edits return 409; a condition is also checked inside the policy+audit transaction to catch races after the read. The legacy DELETE route performs a guarded atomic delete against the server-read revision; it does not implement a client-provided revision precondition and is not used by the new editor. There is no new bulk-delete API. Existing policy IDs/content need no migration.
+Every successful mutation rotates the edit token. The transaction rejects stale revisions with 409. The legacy DELETE route uses the server-read revision and retains a tombstone for a previously published ID. Existing policy IDs and content remain readable, and [legacy backfill](architecture/policy-version-migration.md) is opt-in.
 
-The new routes use the same gateway Cognito authorizer and server administrator-group check. Catalogue pages contain summaries only; detail requires administrator access. Public policy responses strip draft_data, revision, edited_at, published_by and existing index/internal fields. Strongly consistent direct-ID reads and retrieval scans are used on the primary table. Archive does not revoke excerpts already stored in earlier conversations or PDFs.
+Catalogue pages contain summaries. Administrative detail requires `policy.read`. Public policy responses strip draft_data, revision, edited_at, published_by and internal index fields. Strongly consistent direct-ID reads and retrieval scans are used on the primary table. Archive leaves already-stored excerpts in earlier conversations or PDFs.
 
 ## Support requests and explicit source scope — handover 2026-11-04
 
 `POST /ask` additionally accepts `source_scope`: `all` (default), `policies` or `documents`. Policies-only rejects nonempty document IDs and never queries private PDFs. Documents-only requires selected owned PDF IDs and never queries shared policies. Unknown/non-string scopes fail with 400 before AI quota reservation. Returned/stored answers include `source_scope`; legacy history defaults to all in the UI.
 
+To ask about a historical publication, submit `effective_on` as `YYYY-MM-DD` with `source_scope:"policies"` and a specific `policy_id`. The resolver uses Vietnam business dates, blocks recorded archive gaps and rejects a missing predecessor rather than silently using another version. Unavailable evidence returns 404 or 409 before generation. The response and history include `source_effective_on`. Natural-language dates alone do not change source selection.
+
 A follow-up can include `context_conversation_id` from the signed-in customer's history. The agent reads up to 400 characters of the previous question to resolve references and retrieves current sources using the new request's scope. Missing, expired, and other accounts' history entries return 404 before inference. Malformed IDs return 400. Each follow-up creates its own history entry.
 
 
-All support endpoints require gateway JWT authorization. Staff routes additionally require the administrators group.
+All support endpoints require gateway JWT authorization. Staff GET routes require `support.read`. Staff PATCH requires `support.edit`.
 
 | Method | Path | Body/result |
 |---|---|---|
@@ -91,7 +118,7 @@ Customer/staff list endpoints accept combined exact filters `category`, `priorit
 
 ## Shared shop profile — 2026-11-04
 
-All three routes require the existing gateway JWT authorizer. `/admin/shop` also requires the administrators group. Normal application request quota and account-deletion blocking apply.
+All three routes require the existing gateway JWT authorizer. Admin GET requires `shop.read`. Saving or discarding a draft requires `shop.edit`. Publishing or unpublishing requires `shop.publish`. Normal application request quota and account-deletion blocking apply.
 
 | Method | Path | Result |
 |---|---|---|
@@ -110,7 +137,7 @@ Two new routes explicitly use the existing JWT authorizer:
 | Method | Path | Contract |
 |---|---|---|
 | PATCH | `/conversations/{conversation_id}/feedback` | Verified owner only, including for admins; body explicit expected_revision (null initially), rating helpful/not_helpful/null, reason for not_helpful |
-| GET | `/admin/quality?month=YYYY-MM` | Administrators only; current/previous UTC answer month, aggregate counters/rates only |
+| GET | `/admin/quality?month=YYYY-MM` | `quality.read` grants aggregate counters and rates for the current or previous UTC answer month |
 
 Reasons: missing_info/incorrect/citation/unclear/other. No free comment/question/PDF fields are accepted into aggregate measurements. Feedback is offered only for quality_version1 answers; old history is not backfilled. Same target/reason retries return the current snapshot without another vote; conflicting revisions return409. Changes and withdrawal apply signed counter deltas atomically with the owned history snapshot and deletion-marker guard; underflow/corrupt aggregates are rejected. History expiry is not extended. Limits50 mutation reservations/user/day UTC and5000/app/month; reservations may count failed/conflicting attempts.
 
@@ -119,6 +146,16 @@ Successful answer persistence atomically writes history and aggregates: answers,
 DynamoDB transaction-conflict persistence retries are bounded to3 attempts using one ClientRequestToken. Conditional conflicts are never automatically retried and no retrieval/model invocation is repeated by this persistence retry. Existing request quotas/model retry behavior remain. Customer history now hides expired records immediately; filtered pages can be empty with continuation tokens.
 
 Quality report includes available_months, started_at, counters, citation_rate, helpful_rate, average_response_ms and feedback limits. Empty denominators return null, not a perfect score. Citation presence is not factual correctness; feedback is opinion. Export is client-side JSON from the same aggregate-only response.
+## Draft impact analysis
+
+All analysis routes require `analysis.run`, `policy.read` and `policy.review`. A valid ID outside the caller's scope returns 404, a mismatched replay or stale checkpoint returns 409, and a new start beyond the quota returns 429. Analysis uses the business date captured from Vietnam when the execution starts. Reports contain evidence references and controlled risk labels; clients can open the exact source through the existing administrator policy API. See the [analysis contracts and recovery design](architecture/analysis-orchestration.md).
+
+## Compliance case actions
+
+Policy Approvers can `claim_review`, `release_review`, `decide` (confirm/dismiss and reason), `add_task` (title), `unassign_task` (task ID), `verify_task` or `return_task` (task ID and reason), and `resolve` (reason). Policy Editors can `claim_task` or `release_task` (task ID) and `submit_task` (task ID, policy ID, exact version ID, integer line and reason). Eligibility checks include the assigned actor, separation of duties and allowable state. A stale revision or evidence anchor returns 409. See the [case state machine](architecture/compliance-cases.md).
+
+In the operations API, `reassign` requires `reviewer` and `reason`. `evaluate_escalations` takes no extra fields. `acknowledge_escalation` takes `escalation_id`. `set_hold`, `release_hold`, `archive` and `restore_archive` each require `reason`. Repeating evaluation or acknowledgment against the latest revision creates no duplicate audit record. A stale revision returns 409. The history cursor is case-scoped. A filtered page may contain no events and still have a continuation token. [Operational policy and measurements](architecture/compliance-operations.md)
+
 ## Policy business-date extension
 
 Policy drafts accept optional `effective_from` and `effective_until` as real `YYYY-MM-DD` dates, inclusive in Vietnam UTC+07. Missing fields on edits preserve the saved draft/current bounds; explicit empty strings/null clear a bound. End before start is400. Existing no-date rows remain unbounded. Draft isolation, explicit publication and revision/audit behavior remain unchanged.

@@ -14,6 +14,10 @@ Each case includes: purpose, prerequisites, request, expected result, data-impac
 
 ## Authentication Tests
 
+### Local PDF ingestion coverage
+
+The [ingestion regression tests](../tests/unit/test_ingestion.py) use Moto and mocked OCR. They cover owner and filename boundaries, independent copies, concurrent submits, lost commit responses, duplicate and stale dispatches, active and stalled leases, terminal retry and replacement, account deletion races, legacy hashless jobs, pinned S3 versions and redacted logs. Concurrency tests force competing transactions to reach the same pre-commit state. Frontend tests verify the returned canonical ID is followed. AWS service permissions, real delivery and regional latency require a separately authorized integration run.
+
 ### IT-01: Health endpoint is public
 - **Purpose:** Confirm `/health` requires no JWT.
 - **Prereq:** Deployed API URL.

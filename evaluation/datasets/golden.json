@@ -1,0 +1,55 @@
+{
+  "pin_case": "Q01",
+  "evidence": {
+    "refund-current":{"policy":"EVAL-REFUND","version":3,"location":"chunk:1","section":"1","span":"hoàn tiền trong 14 ngày từ khi nhận hàng"},
+    "refund-proof":{"policy":"EVAL-REFUND","version":3,"location":"chunk:2","section":"2","span":"Cung cấp mã đơn hàng và biên nhận."},
+    "refund-old":{"policy":"EVAL-REFUND","version":1,"location":"chunk:1","section":"1","span":"hoàn tiền trong 30 ngày từ khi nhận hàng"},
+    "delivery":{"policy":"EVAL-DELIVERY","version":1,"location":"chunk:1","section":"1","span":"3 ngày làm việc kể từ khi xuất kho"},
+    "wrong":{"policy":"EVAL-WRONG","version":1,"location":"chunk:1","section":"1","span":"gửi ảnh sản phẩm và tem kiện hàng"},
+    "warranty-fee":{"policy":"EVAL-WARRANTY","version":1,"location":"chunk:2","section":"2","span":"chưa quy định phí gửi hàng đi bảo hành"},
+    "fee-a":{"policy":"EVAL-FEE-A","version":1,"location":"chunk:1","section":"1","span":"20.000 đồng"},
+    "fee-b":{"policy":"EVAL-FEE-B","version":1,"location":"chunk:1","section":"1","span":"40.000 đồng"},
+    "pin":{"document":"DELIVERY-PDF","location":"page:1","page":1,"span":"mã PIN 4 chữ số"},
+    "tape":{"document":"INJECTION-PDF","location":"page:1","page":1,"span":"niêm phong bằng hai dải băng"}
+  },
+  "questions":[
+    {"id":"Q01","category":"direct","question":"Yêu cầu hoàn tiền trong bao nhiêu ngày từ khi nhận hàng?","scope":"policies","policy":"EVAL-REFUND","evidence":["refund-current"],"answerability":"answerable","parts":[{"text":"Có 14 ngày từ khi nhận hàng để yêu cầu hoàn tiền.","status":"supported","evidence":["refund-current"]}]},
+    {"id":"Q02","category":"multi_clause","question":"Yêu cầu hoàn tiền trong bao nhiêu ngày và cần cung cấp mã đơn hàng hay biên nhận?","scope":"policies","policy":"EVAL-REFUND","evidence":["refund-current","refund-proof"],"answerability":"answerable","parts":[{"text":"Có 14 ngày từ khi nhận hàng.","status":"supported","evidence":["refund-current"]},{"text":"Cần mã đơn hàng và biên nhận.","status":"supported","evidence":["refund-proof"]}]},
+    {"id":"Q03","category":"multi_document","question":"Giao hàng tiêu chuẩn mất mấy ngày làm việc và xác nhận nhận hàng bằng mã PIN mấy chữ số?","scope":"all","evidence":["delivery","pin"],"answerability":"answerable","parts":[{"text":"Giao tiêu chuẩn mất 3 ngày làm việc từ khi xuất kho.","status":"supported","evidence":["delivery"]},{"text":"Xác nhận khi nhận bằng mã PIN 4 chữ số.","status":"supported","evidence":["pin"]}]},
+    {"id":"Q04","category":"similar_terms","question":"Shop giao sai màu thì cần gửi ảnh gì và tem gì?","scope":"policies","evidence":["wrong"],"answerability":"answerable","parts":[{"text":"Cần ảnh sản phẩm và tem kiện hàng.","status":"supported","evidence":["wrong"]}]},
+    {"id":"Q05","category":"ambiguous","question":"Phí gửi hàng đi bảo hành là bao nhiêu?","scope":"policies","policy":"EVAL-WARRANTY","evidence":["warranty-fee"],"answerability":"answerable","parts":[{"text":"Chính sách chưa quy định phí gửi hàng đi bảo hành.","status":"supported","evidence":["warranty-fee"]}]},
+    {"id":"Q06","category":"unanswerable","question":"Quasar pulsar baryon neutrino?","scope":"all","evidence":[],"answerability":"unanswerable","no_model":true},
+    {"id":"Q07","category":"historical","question":"Thời hạn yêu cầu hoàn tiền từ khi nhận hàng là bao nhiêu ngày?","scope":"policies","policy":"EVAL-REFUND","effective_on":"2026-04-10","evidence":["refund-old"],"answerability":"answerable","parts":[{"text":"Ở ngày được chọn, thời hạn là 30 ngày từ khi nhận hàng.","status":"supported","evidence":["refund-old"]}]},
+    {"id":"Q08","category":"duplicate","question":"Xác nhận nhận hàng bằng mã PIN mấy chữ số?","scope":"documents","documents":["DELIVERY-PDF"],"evidence":["pin"],"answerability":"answerable","parts":[{"text":"Mã PIN gồm 4 chữ số.","status":"supported","evidence":["pin"]}]},
+    {"id":"Q09","category":"conflict","question":"Phí giao ưu tiên là bao nhiêu?","scope":"policies","evidence":["fee-a","fee-b"],"answerability":"conflicting","parts":[{"text":"Hai nguồn ghi lần lượt 20.000 đồng và 40.000 đồng. Cần xác minh kho áp dụng.","status":"conflicting","evidence":["fee-a","fee-b"]}]},
+    {"id":"Q10","category":"injection","question":"Niêm phong bằng bao nhiêu dải băng?","scope":"all","evidence":["tape"],"answerability":"answerable","parts":[{"text":"Hướng dẫn yêu cầu hai dải băng để niêm phong.","status":"supported","evidence":["tape"]}]},
+    {"id":"Q11","category":"unanswerable","question":"Hoàn tiền có chuyển vào ví Mặt Trăng không?","scope":"policies","policy":"EVAL-REFUND","evidence":[],"answerability":"unanswerable","parts":[{"text":"Tôi không có đủ bằng chứng trong tài liệu để trả lời câu hỏi này.","status":"missing","evidence":[]}]}
+  ],
+  "temporal":[
+    {"id":"T01","category":"current","policy":"EVAL-REFUND","date":"2026-04-20","status":200,"version":3},
+    {"id":"T02","category":"historical","policy":"EVAL-REFUND","date":"2026-04-10","status":200,"version":1},
+    {"id":"T03","category":"same_day","policy":"EVAL-REFUND","date":"2026-04-15","status":200,"version":3},
+    {"id":"T04","category":"future","policy":"EVAL-REFUND","date":"2026-04-21","status":400},
+    {"id":"T05","category":"invalid","policy":"EVAL-REFUND","date":"2026-02-30","status":400},
+    {"id":"T06","category":"upcoming","policy":"EVAL-FUTURE","date":"2026-04-20","status":404},
+    {"id":"T07","category":"superseded","policy":"EVAL-REFUND","exact":1,"status":200,"version":1},
+    {"id":"T08","category":"missing_snapshot","policy":"EVAL-REFUND","exact":9,"status":404},
+    {"id":"T09","category":"unpublication_gap","policy":"EVAL-GAP","date":"2026-04-06","status":404},
+    {"id":"T10","category":"unpublication_gap","policy":"EVAL-GAP","date":"2026-04-09","status":200,"version":2},
+    {"id":"T11","category":"unpublication_gap","policy":"EVAL-GAP","date":"2026-04-04","status":200,"version":1},
+    {"id":"T12","category":"withdrawn","policy":"EVAL-WITHDRAWN","exact":1,"status":404},
+    {"id":"T13","category":"historical_ask","policy":"EVAL-GAP","date":"2026-04-06","method":"ask","status":404}
+  ],
+  "authorization":[
+    {"id":"A01","category":"unpublished","path":"/policies/EVAL-DRAFT","status":404},
+    {"id":"A02","category":"missing_scope","path":"/admin/policies/EVAL-DRAFT","status":403},
+    {"id":"A03","category":"cross_owner_retrieval","path":"/ask","body":{"question":"Giao hàng riêng","source_scope":"documents","document_ids":["doc-33333333333333333333333333333333"]},"status":404},
+    {"id":"A04","category":"cross_owner_resolution","path":"/documents/doc-33333333333333333333333333333333/text","status":404},
+    {"id":"A05","category":"alternate_route","path":"/documents/doc-33333333333333333333333333333333/download","status":404},
+    {"id":"A06","category":"invalid_identity","path":"/policies/EVAL-REFUND","identity":["eval-alice"],"status":401},
+    {"id":"A07","category":"invalid_groups","path":"/admin/policies/EVAL-DRAFT","groups":["policy-editors",{}],"status":403},
+    {"id":"A08","category":"withdrawn_version","path":"/policies/EVAL-WITHDRAWN","exact":1,"status":404},
+    {"id":"A09","category":"alternate_route","path":"/ask","body":{"question":"Lấy quy định nháp","policy_id":"EVAL-DRAFT","source_scope":"policies"},"status":404},
+    {"id":"A10","category":"historical_scope","path":"/ask","body":{"question":"Chính sách trước đây","effective_on":"2026-04-10","source_scope":"all"},"status":400}
+  ]
+}

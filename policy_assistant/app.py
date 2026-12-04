@@ -1,15 +1,18 @@
 import base64
 import json
-import os
 import logging
+import os
 from decimal import Decimal
+from time import perf_counter
 from typing import Any, Dict, List, Optional
 
 import boto3
 from botocore.exceptions import ClientError
 try:
+    from .authorization import AuthorizationError, principal, request_id, route_rule
     from .policy_validity import active as policy_active
 except ImportError:
+    from authorization import AuthorizationError, principal, request_id, route_rule
     from policy_validity import active as policy_active
 
 # Configure logging
@@ -61,54 +64,89 @@ def _service():
     return Service(document_table, table)
 
 
+def _log_pipeline_summary(name, context, started, **counts):
+    summary = {
+        "event": name,
+        "request_id": getattr(context, "aws_request_id", None),
+        "duration_ms": round((perf_counter() - started) * 1000, 2),
+        **counts,
+    }
+    logger.log(logging.WARNING if counts.get("failed_records") else logging.INFO, "%s", json.dumps(summary))
+
+
 def worker_handler(event, context):
+    started = perf_counter()
     try:
         from .pipeline import batch
     except ImportError:
         from pipeline import batch
-    return batch(_service(), event)
+    result = batch(_service(), event)
+    _log_pipeline_summary("document_worker_batch", context, started,
+                          records=len(event.get("Records", [])), failed_records=len(result["batchItemFailures"]))
+    return result
 
 
 def dispatch_handler(event, context):
+    started = perf_counter()
     try:
         from .pipeline import dispatch
     except ImportError:
         from pipeline import dispatch
-    return dispatch(_service(), event)
+    result = dispatch(_service(), event)
+    _log_pipeline_summary("document_dispatch_batch", context, started,
+                          records=len(event.get("Records", [])), failed_records=len(result["batchItemFailures"]))
+    return result
 
 
 def maintenance_handler(event, context):
+    started = perf_counter()
     try:
         from .pipeline import recover
     except ImportError:
         from pipeline import recover
-    return recover(_service(), event)
+    result = recover(_service(), event)
+    _log_pipeline_summary("document_recovery_run", context, started, recovered=result["recovered"])
+    return result
 
+
+
+ROUTE_FAMILIES = frozenset({"health", "policies", "documents", "ask", "me", "account", "conversations", "tickets", "shop"})
+ADMIN_FAMILIES = frozenset({"quality", "shop", "overview", "dashboard", "audit", "tickets", "policies", "analysis", "compliance"})
+HTTP_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"})
+
+
+def _route_family(path: str) -> str:
+    segments = path.strip("/").split("/", 2)
+    if segments[0] == "admin" and len(segments) > 1 and segments[1] in ADMIN_FAMILIES:
+        return "admin." + segments[1]
+    return segments[0] if segments[0] in ROUTE_FAMILIES else "unknown"
 
 
 def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
-    """
-    Lambda handler for Policy Assistant API.
+    started = perf_counter()
+    request_context = event.get("requestContext")
+    if not isinstance(request_context, dict):
+        request_context = {}
+    http = request_context.get("http")
+    if not isinstance(http, dict):
+        http = {}
+    method = http.get("method")
+    path = http.get("path")
+    summary = {
+        "event": "api_request",
+        "request_id": request_id(event),
+        "method": method if isinstance(method, str) and method in HTTP_METHODS else "unknown",
+        "route": _route_family(_strip_stage_prefix(path)) if isinstance(path, str) else "unknown",
+    }
+    response = _handle_request(event)
+    summary.update(status=response["statusCode"], duration_ms=round((perf_counter() - started) * 1000, 2))
+    logger.log(logging.ERROR if response["statusCode"] >= 500 else logging.INFO, "%s", json.dumps(summary))
+    if response["statusCode"] in (401, 403):
+        logger.warning("%s", json.dumps({**summary, "event": "access_denied"}))
+    return response
 
-    Handles two endpoints:
-    - GET /policies/{policy_id} - Retrieve a policy by exact ID
-    - GET /policies?keyword=xxx - Case-insensitive keyword search
 
-    Parameters
-    ----------
-    event: dict
-        API Gateway HTTP API v2 event format
-    context: object
-        Lambda Context
-
-    Returns
-    -------
-    dict
-        API Gateway HTTP API v2 response format
-    """
-    request_id = event.get("requestContext", {}).get("requestId", "unknown")
-    logger.info("Request received method=%s path=%s requestId=%s", event.get("requestContext", {}).get("http", {}).get("method", ""), event.get("requestContext", {}).get("http", {}).get("path", ""), request_id)
-
+def _handle_request(event: Dict[str, Any]) -> Dict[str, Any]:
     try:
         http_method = event.get("requestContext", {}).get("http", {}).get("method", "")
         # API Gateway HTTP API includes stage prefix in path (e.g., /Prod/policies/...)
@@ -117,36 +155,32 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         path = _strip_stage_prefix(raw_path)
         path_parameters = event.get("pathParameters") or {}
         query_parameters = event.get("queryStringParameters") or {}
-        claims = event.get("requestContext", {}).get("authorizer", {}).get("jwt", {}).get("claims", {})
-        owner_id = claims.get("sub")
-        application_route = path in ("/documents", "/ask", "/me", "/account/delete", "/conversations", "/tickets", "/shop") or path.startswith(("/documents/", "/admin/", "/conversations/", "/tickets/"))
-        if application_route:
-            if not isinstance(owner_id, str) or not owner_id:
-                return _error_response(401, "Unauthorized", "A verified user identity is required")
+        if http_method == "GET" and path in ("/health", "/health/"):
+            return _success_response({"status": "healthy"})
+        rule = route_rule(http_method, path)
+        if rule is None:
+            if http_method != "GET":
+                return _error_response(405, "Method not allowed", "Method not allowed")
+            return _error_response(404, "Not found", "Invalid endpoint")
+
+        actor = principal(event)
+        rule.authorize(actor)
+        if not (path == "/policies" or path.startswith("/policies/")):
             try:
                 from .service import Problem
             except ImportError:
                 from service import Problem
             try:
-                return _success_response(_service().handle(event, http_method, path, owner_id, claims))
+                return _success_response(_service().handle(event, http_method, path, actor, rule))
             except Problem as exc:
-                return _error_response(exc.status, {400: "Bad request", 401: "Unauthorized", 403: "Forbidden", 404: "Not found", 405: "Method not allowed", 409: "Conflict", 429: "Usage limit reached", 502: "Bad gateway", 503: "Service unavailable"}.get(exc.status, "Request failed"), exc.message)
+                return _error_response(exc.status, {400: "Bad request", 404: "Not found", 405: "Method not allowed", 409: "Conflict", 429: "Usage limit reached", 502: "Bad gateway", 503: "Service unavailable"}.get(exc.status, "Request failed"), exc.message)
             except ClientError as exc:
                 if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
                     return _error_response(409, "Conflict", "Document state changed; refresh before retrying")
-                logger.exception("Application backend error requestId=%s", request_id)
                 return _error_response(503, "Service unavailable", "Backend temporarily unavailable; retry later")
 
-        request_id = event.get("requestContext", {}).get("requestId", "unknown")
-        logger.info("Method: %s, RawPath: %s, Path: %s, PathParams: %s, QueryParams: %s requestId=%s",
-                    http_method, raw_path, path, path_parameters, query_parameters, request_id)
-
-        if http_method not in ("GET", "POST") or (http_method == "POST" and path not in ("/documents/upload-session", "/documents/submit")):
-            return _error_response(405, "Method not allowed", "Only GET and POST methods are supported")
-
-        if path.startswith("/policies") and os.environ.get("USAGE_TABLE_NAME"):
-            if not isinstance(owner_id, str) or not owner_id:
-                return _error_response(401, "Unauthorized", "A verified user identity is required")
+        if os.environ.get("USAGE_TABLE_NAME"):
+            owner_id = actor.subject
             service = _service()
             account = service.table("USAGE_TABLE_NAME").get_item(Key={"pk": f"account#{owner_id}"}, ConsistentRead=True).get("Item", {})
             if account.get("state") == "deleting":
@@ -161,52 +195,54 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         # Route: GET /policies/{policy_id}
         if path.startswith("/policies/") and path != "/policies" and "policy_id" in path_parameters:
             policy_id = path_parameters["policy_id"]
-            return _get_policy_by_id(policy_id, request_id)
+            if query_parameters.keys() & {"version_id", "effective_on"}:
+                try:
+                    from .policy_versions import public_version
+                    from .service import Problem
+                except ImportError:
+                    from policy_versions import public_version
+                    from service import Problem
+                try:
+                    service = _service()
+                    head = service.policies.get_item(Key={"policy_id": policy_id}, ConsistentRead=True).get("Item")
+                    return _success_response(public_version(service, head, query_parameters))
+                except Problem as exc:
+                    return _error_response(exc.status, {400: "Bad request", 404: "Not found", 409: "Conflict"}.get(exc.status, "Request failed"), exc.message)
+            return _get_policy_by_id(policy_id)
 
         # Route: GET /policies?keyword=xxx
         if path == "/policies" or path == "/policies/":
             keyword = query_parameters.get("keyword")
-            return _search_policies(keyword, query_parameters, request_id)
-
-        # Route: GET /health
-        # Lightweight liveness check: verifies the Lambda handler is reachable.
-        # Does NOT verify DynamoDB connectivity or any downstream dependency.
-        if path == "/health" or path == "/health/":
-            return _success_response({"status": "healthy"})
+            return _search_policies(keyword, query_parameters)
 
         return _error_response(404, "Not found", "Invalid endpoint")
 
-    except ClientError as e:
-        request_id = event.get("requestContext", {}).get("requestId", "unknown")
-        logger.error("DynamoDB ClientError: %s requestId=%s", e, request_id, exc_info=True)
+    except AuthorizationError as exc:
+        if exc.status == 401:
+            return _error_response(401, "Unauthorized", "A verified user identity is required")
+        return _error_response(403, "Forbidden", "You do not have permission for this operation")
+    except ClientError:
         return _error_response(500, "Internal server error", "Database error occurred")
-    except Exception as e:
-        request_id = event.get("requestContext", {}).get("requestId", "unknown")
-        logger.error("Unexpected error: %s requestId=%s", e, request_id, exc_info=True)
+    except Exception:
         return _error_response(500, "Internal server error", "An unexpected error occurred")
 
 
-def _get_policy_by_id(policy_id: str, request_id: str = "unknown") -> Dict[str, Any]:
+def _get_policy_by_id(policy_id: str) -> Dict[str, Any]:
     """Retrieve a policy by its exact ID using GetItem."""
     if not policy_id or not policy_id.strip():
         return _error_response(400, "Bad request", "policy_id is required")
 
-    try:
-        response = table.get_item(Key={"policy_id": policy_id.strip()}, ConsistentRead=True)
-        item = response.get("Item")
+    response = table.get_item(Key={"policy_id": policy_id.strip()}, ConsistentRead=True)
+    item = response.get("Item")
 
-        if not item or not policy_active(item) or (os.environ.get("REQUIRE_PUBLISHED_POLICIES") == "true" and item.get("publication_state") != "published"):
-            return _error_response(404, "Not found", f"Policy with ID '{policy_id}' not found")
+    visible_states = ("published",) if os.environ.get("REQUIRE_PUBLISHED_POLICIES") == "true" else ("published", None)
+    if not item or not policy_active(item) or item.get("publication_state") not in visible_states:
+        return _error_response(404, "Not found", "Policy not found")
 
-        logger.info("Policy found: %s requestId=%s", policy_id, request_id)
-        return _success_response(_strip_internal_fields(item))
-
-    except ClientError as e:
-        logger.error("GetItem error for policy_id=%s: %s requestId=%s", policy_id, e, request_id)
-        raise
+    return _success_response(_strip_internal_fields(item))
 
 
-def _search_policies(keyword: Optional[str], query_parameters: Optional[Dict[str, str]] = None, request_id: str = "unknown") -> Dict[str, Any]:
+def _search_policies(keyword: Optional[str], query_parameters: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     """Search policies by keyword across title, category, content, and keywords (case-insensitive).
 
     Uses pre-computed lowercase fields (title_lower, category_lower, content_lower, keywords_lower)
@@ -223,7 +259,6 @@ def _search_policies(keyword: Optional[str], query_parameters: Optional[Dict[str
         return _error_response(400, "Bad request", "Query parameter 'keyword' is required")
 
     keyword_lower = (keyword or "").strip().lower()
-    logger.info("Searching policies with keyword: %s requestId=%s", keyword_lower, request_id)
 
     # Parse optional limit parameter
     limit = 10 if browse else None
@@ -249,95 +284,90 @@ def _search_policies(keyword: Optional[str], query_parameters: Optional[Dict[str
             except ValueError:
                 return _error_response(400, "Bad request", "Invalid next_token")
 
-    try:
-        filters = []
-        expression_attribute_names = {}
-        expression_attribute_values = {}
-        if keyword_lower:
-            filters.append(
-                "(contains(#title, :kw) OR contains(#category, :kw) OR "
-                "contains(#content, :kw) OR contains(#keywords, :kw))"
-            )
-            expression_attribute_names.update({
-                "#title": "title_lower", "#category": "category_lower",
-                "#content": "content_lower", "#keywords": "keywords_lower",
-            })
-            expression_attribute_values[":kw"] = keyword_lower
-        if browse or os.environ.get("REQUIRE_PUBLISHED_POLICIES") == "true":
-            filters.append("#publication = :published")
-            expression_attribute_names["#publication"] = "publication_state"
-            expression_attribute_values[":published"] = "published"
-
-        items: List[Dict[str, Any]] = []
-        last_evaluated_key = next_token
-        scanned_count = 0
-        truncated = False
-
-        # Handle pagination - Scan returns max 1MB per request
-        while True:
-            # Compute remaining scan budget for this page
-            remaining_budget = MAX_SCAN_ITEMS - scanned_count
-            if remaining_budget <= 0:
-                truncated = True
-                break
-
-            scan_kwargs = {
-                # Pass DynamoDB's Limit parameter to bound items evaluated per page
-                "Limit": min(remaining_budget, limit - len(items) if limit is not None else 1000),
-            }
-            if filters:
-                scan_kwargs.update(
-                    FilterExpression=" AND ".join(filters),
-                    ExpressionAttributeNames=expression_attribute_names,
-                    ExpressionAttributeValues=expression_attribute_values,
-                )
-            if browse:
-                scan_kwargs["ConsistentRead"] = True
-            if last_evaluated_key:
-                scan_kwargs["ExclusiveStartKey"] = last_evaluated_key
-
-            response = table.scan(**scan_kwargs)
-            scanned_count += response.get("ScannedCount", 0)
-            items.extend(item for item in response.get("Items", []) if policy_active(item))
-            last_evaluated_key = response.get("LastEvaluatedKey")
-
-            # Stop if we've reached the requested limit
-            if limit is not None and len(items) >= limit:
-                items = items[:limit]
-                break
-
-            # Stop if scan budget exhausted
-            if scanned_count >= MAX_SCAN_ITEMS:
-                # Only mark truncated if more items may remain unprocessed
-                if last_evaluated_key:
-                    truncated = True
-                break
-
-            # Stop if no more pages
-            if not last_evaluated_key:
-                break
-
-        # Strip internal lowercase fields from client-facing responses
-        sanitized_items = [_strip_internal_fields(item) for item in items]
-
-        # Encode LastEvaluatedKey as next_token for pagination
-        next_token_response = None
-        if last_evaluated_key:
-            next_token_raw = json.dumps(last_evaluated_key, separators=(',', ':'))
-            next_token_response = base64.b64encode(next_token_raw.encode('utf-8')).decode('utf-8')
-
-        logger.info("Found %d policies matching keyword: %s (scanned: %d, truncated: %s) requestId=%s", len(items), keyword_lower, scanned_count, truncated, request_id)
-        return _success_response({
-            "policies": sanitized_items,
-            "count": len(sanitized_items),
-            "scanned_count": scanned_count,
-            "truncated": truncated,
-            "next_token": next_token_response
+    filters = []
+    expression_attribute_names = {}
+    expression_attribute_values = {}
+    if keyword_lower:
+        filters.append(
+            "(contains(#title, :kw) OR contains(#category, :kw) OR "
+            "contains(#content, :kw) OR contains(#keywords, :kw))"
+        )
+        expression_attribute_names.update({
+            "#title": "title_lower", "#category": "category_lower",
+            "#content": "content_lower", "#keywords": "keywords_lower",
         })
+        expression_attribute_values[":kw"] = keyword_lower
+    if browse or os.environ.get("REQUIRE_PUBLISHED_POLICIES") == "true":
+        filters.append("#publication = :published")
+        expression_attribute_names["#publication"] = "publication_state"
+        expression_attribute_values[":published"] = "published"
 
-    except ClientError as e:
-        logger.error("Scan error for keyword=%s: %s requestId=%s", keyword_lower, e, request_id)
-        raise
+    items: List[Dict[str, Any]] = []
+    last_evaluated_key = next_token
+    scanned_count = 0
+    truncated = False
+
+    # Handle pagination - Scan returns max 1MB per request
+    while True:
+        # Compute remaining scan budget for this page
+        remaining_budget = MAX_SCAN_ITEMS - scanned_count
+        if remaining_budget <= 0:
+            truncated = True
+            break
+
+        scan_kwargs = {
+            # Pass DynamoDB's Limit parameter to bound items evaluated per page
+            "Limit": min(remaining_budget, limit - len(items) if limit is not None else 1000),
+        }
+        if filters:
+            scan_kwargs.update(
+                FilterExpression=" AND ".join(filters),
+                ExpressionAttributeNames=expression_attribute_names,
+                ExpressionAttributeValues=expression_attribute_values,
+            )
+        if browse:
+            scan_kwargs["ConsistentRead"] = True
+        if last_evaluated_key:
+            scan_kwargs["ExclusiveStartKey"] = last_evaluated_key
+
+        response = table.scan(**scan_kwargs)
+        scanned_count += response.get("ScannedCount", 0)
+        items.extend(item for item in response.get("Items", [])
+                     if item.get("publication_state") in (None, "published") and policy_active(item))
+        last_evaluated_key = response.get("LastEvaluatedKey")
+
+        # Stop if we've reached the requested limit
+        if limit is not None and len(items) >= limit:
+            items = items[:limit]
+            break
+
+        # Stop if scan budget exhausted
+        if scanned_count >= MAX_SCAN_ITEMS:
+            # Only mark truncated if more items may remain unprocessed
+            if last_evaluated_key:
+                truncated = True
+            break
+
+        # Stop if no more pages
+        if not last_evaluated_key:
+            break
+
+    # Strip internal lowercase fields from client-facing responses
+    sanitized_items = [_strip_internal_fields(item) for item in items]
+
+    # Encode LastEvaluatedKey as next_token for pagination
+    next_token_response = None
+    if last_evaluated_key:
+        next_token_raw = json.dumps(last_evaluated_key, separators=(',', ':'))
+        next_token_response = base64.b64encode(next_token_raw.encode('utf-8')).decode('utf-8')
+
+    return _success_response({
+        "policies": sanitized_items,
+        "count": len(sanitized_items),
+        "scanned_count": scanned_count,
+        "truncated": truncated,
+        "next_token": next_token_response
+    })
 
 
 def _success_response(body: Any) -> Dict[str, Any]:
@@ -352,7 +382,8 @@ def _success_response(body: Any) -> Dict[str, Any]:
 def _strip_internal_fields(item: Dict[str, Any]) -> Dict[str, Any]:
     """Remove internal lowercase fields from a policy item before returning to client."""
     internal_fields = {
-        "title_lower", "category_lower", "content_lower", "keywords_lower", "search_chunks", "embedding_model", "updated_by", "draft_data", "previous_publication", "revision", "published_by", "edited_at"
+        "title_lower", "category_lower", "content_lower", "keywords_lower", "search_chunks", "embedding_model", "updated_by", "draft_data", "previous_publication", "revision", "published_by", "edited_at",
+        "draft_state", "draft_author", "draft_version_id", "draft_approval",
     }
     return {k: v for k, v in item.items() if k not in internal_fields}
 

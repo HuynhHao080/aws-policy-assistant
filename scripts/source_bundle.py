@@ -16,8 +16,11 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 ROOT_FILES = ('README.md', '.gitignore', 'template.yaml', 'pytest.ini')
-DIRECTORIES = ('policy_assistant', 'frontend', 'tests', 'scripts', 'docs')
-SKIP = {'node_modules', 'dist', '__pycache__', '.pytest_cache', '.git', '.aws', '.aws-sam', '.deployment'}
+DIRECTORIES = ('policy_assistant', 'frontend', 'tests', 'scripts', 'docs', 'evaluation')
+SKIP = {'node_modules', 'dist', 'build', '__pycache__', '.pytest_cache', '.git', '.aws', '.aws-sam',
+        '.sam-build', '.sam-cache', '.deployment', '.tmp_test'}
+PRIVATE_NAMES = {'credentials', '.npmrc', 'jwt_token.tmp', 'session.json', 'download_json.json',
+                 'packaged.yaml', 'samconfig.toml'}
 EXTENSIONS = {'.py', '.md', '.json', '.csv', '.txt', '.html', '.js', '.mjs', '.cjs', '.css', '.woff2', '.ttf'}
 REQUIRED = {'README.md', 'template.yaml', 'pytest.ini', '.github/workflows/ci.yml',
             'policy_assistant/app.py', 'policy_assistant/requirements.txt',
@@ -30,6 +33,7 @@ PATTERNS = {
     'private_key': re.compile(r'-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----'),
     'jwt': re.compile(r'\beyJ[A-Za-z0-9_-]{17,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\b'),
     'signed_url': re.compile(r'(?:X-Amz-Signature|X-Amz-Security-Token)=[A-Za-z0-9%+/]{32,}', re.I),
+    'github_token': re.compile(r'\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})\b'),
 }
 
 
@@ -61,10 +65,19 @@ def eligible(name: str) -> bool:
     if name in ROOT_FILES or name == '.github/workflows/ci.yml':
         return True
     path = PurePosixPath(name)
+    parts = tuple(part.casefold() for part in path.parts)
+    basename = parts[-1]
     return (path.parts[0] in DIRECTORIES and len(path.parts) > 1
-            and not any(p in SKIP or p.startswith('.env') for p in path.parts)
+            and not any(excluded(part) for part in parts)
             and path.suffix.lower() in EXTENSIONS
-            and name != 'frontend/config.json')
+            and basename not in PRIVATE_NAMES
+            and not (basename.endswith('_url.txt') or basename.startswith('download_url'))
+            and not (parts[0] == 'frontend' and basename == 'config.json'))
+
+
+def excluded(part: str) -> bool:
+    key = part.casefold()
+    return key in SKIP or key.startswith(('.env', '.tmp_sam'))
 
 
 def collect(root: Path) -> dict[str, bytes]:
@@ -90,7 +103,7 @@ def collect(root: Path) -> dict[str, bytes]:
         if start.is_symlink():
             raise ValueError('Linked source directories are not eligible')
         for parent, dirs, names in os.walk(start, followlinks=False):
-            dirs[:] = sorted(d for d in dirs if d not in SKIP)
+            dirs[:] = sorted(d for d in dirs if not excluded(d))
             if any((Path(parent) / d).is_symlink() for d in dirs):
                 raise ValueError('Linked source directories are not eligible')
             for name in sorted(names):
@@ -137,7 +150,7 @@ def create(root: Path, output: Path) -> dict:
     return {'archive': str(output), 'sha256': digest(output.read_bytes()), 'source_files': len(manifest['files']), 'bytes': output.stat().st_size}
 
 
-def verify(archive_path: Path, extract_to: Path | None = None) -> dict:
+def verify(archive_path: Path, extract_to: Path | None = None, compare_to: Path | None = None) -> dict:
     with zipfile.ZipFile(archive_path) as archive:
         entries = archive.infolist()
         if len({e.filename.casefold() for e in entries}) != len(entries):
@@ -170,6 +183,8 @@ def verify(archive_path: Path, extract_to: Path | None = None) -> dict:
                 raise ValueError('Source checksum mismatch: ' + name)
             scan(name, data)
             files[name] = data
+        if compare_to is not None and collect(compare_to) != files:
+            raise ValueError('Archive differs from the eligible source snapshot')
         if extract_to is not None:
             extract_to = extract_to.resolve()
             extract_to.mkdir(parents=True, exist_ok=False)
@@ -181,6 +196,7 @@ def verify(archive_path: Path, extract_to: Path | None = None) -> dict:
                 destination.write_bytes(data)
             (extract_to / MANIFEST).write_bytes(archive.read(MANIFEST))
     return {'sha256': digest(archive_path.read_bytes()), 'source_files': len(files), 'checksums_verified': True,
+            'source_snapshot_matched': True if compare_to is not None else None,
             'extracted_to': str(extract_to) if extract_to else None,
             'scope': 'Offline archive integrity/pattern checks only; not proof of production readiness or absence of all secrets.'}
 
@@ -193,8 +209,9 @@ def main():
     check = commands.add_parser('verify')
     check.add_argument('--archive', type=Path, required=True)
     check.add_argument('--extract-to', type=Path)
+    check.add_argument('--compare-to', type=Path, help='Compare all allowlisted files against this source directory')
     args = parser.parse_args()
-    result = create(ROOT, args.output) if args.command == 'create' else verify(args.archive, args.extract_to)
+    result = create(ROOT, args.output) if args.command == 'create' else verify(args.archive, args.extract_to, args.compare_to)
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
