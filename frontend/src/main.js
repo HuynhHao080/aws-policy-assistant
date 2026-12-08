@@ -91,7 +91,7 @@ function noticeAt(target,message,error=false){target.replaceChildren(node('span'
 function notify(message,error=false){if($('ticket-dialog').open){noticeAt($('ticket-dialog-notice'),message,error);return;}noticeAt($('notice'),message,error);}
 function fail(error){const message=error.status===401?'Phiên đăng nhập đã hết hạn hoặc bạn chưa đăng nhập. Hãy đăng nhập để tiếp tục.':error.status===403?'Tài khoản này không có quyền thực hiện thao tác.':error.status===429?'Đã đạt hạn mức sử dụng trong ngày hoặc tháng. Hãy kiểm tra hạn mức và thử lại sau.':error instanceof TypeError&&/fetch|network/i.test(error.message)?'Kết nối bị gián đoạn. Hãy kiểm tra trạng thái trước khi gửi lại để tránh tạo trùng dữ liệu.':error.message||'Chưa thể hoàn tất. Vui lòng thử lại.';notify(message,true);}
 function button(label,action,className='text-button') { const item=node('button',label,className);item.type='button';item.addEventListener('click',()=>guard(item,action));return item; }
-async function guard(control,action) { if(control?.disabled)return; if(control){control.disabled=true;control.setAttribute('aria-busy','true');}try{return await action();}catch(error){fail(error);}finally{if(control){control.disabled=false;control.removeAttribute('aria-busy');}if(control?.closest('#admin-policy-form')||['new-policy','restore-policy','review-policy-deadlines'].includes(control?.id))renderPolicyEditorStatus();if(control?.closest('#ticket-dialog'))renderSupportControls();if(control?.closest('#shop-form')||control?.id==='reload-shop')renderShopControls();} }
+async function guard(control,action) { if(control?.disabled)return;const epoch=sessionEpoch; if(control){control.disabled=true;control.setAttribute('aria-busy','true');}try{return await action();}catch(error){fail(error);}finally{if(control){if(epoch===sessionEpoch||control.matches('[data-view],#auth-button'))control.disabled=false;control.removeAttribute('aria-busy');}if(control?.closest('#admin-policy-form')||['new-policy','restore-policy','review-policy-deadlines'].includes(control?.id))renderPolicyEditorStatus();if(control?.closest('#ticket-dialog'))renderSupportControls();if(control?.closest('#shop-form')||control?.id==='reload-shop')renderShopControls();} }
 function needApi() { if(!api)throw new Error('Dịch vụ chưa được kết nối.');if(!state.user)throw Object.assign(new Error('Vui lòng đăng nhập.'),{status:401}); }
 const adminPermissions = {
   overview:'operations.read', policies:'policy.read', support:'support.read',
@@ -241,6 +241,25 @@ function clearPrivateState() {
   complianceWorkspace.clear();
   $('question').value='';updateQuestionControls();$('pdf-file').value='';$('upload-status').textContent='';$('delete-confirmation').value='';fillPolicyEditor(null);$('admin-policy-keyword').value='';$('more-admin-policies').classList.add('hidden');
   $('notice').classList.add('hidden');signedIn();
+}
+function expireSession() {
+  manager.stopSilentRenew();
+  clearPrivateState();
+  manager.removeUser().catch(()=>{});
+  notify('Phiên đăng nhập hết hạn. Hãy đăng nhập lại.',true);
+}
+async function apiToken() {
+  if (!state.user?.expired) return state.user?.id_token;
+  const epoch = sessionEpoch;
+  try {
+    const user = await manager.signinSilent();
+    if (epoch !== sessionEpoch) return null;
+    state.user = user;
+    return user?.id_token;
+  } catch {
+    if (epoch === sessionEpoch && state.user?.expired) expireSession();
+    return null;
+  }
 }
 async function navigate(view,{historyMode='push',focus=false}={}) {
   const linkedPolicy = policyLinkRoute(view);
@@ -1774,7 +1793,7 @@ $('upload-form').addEventListener('submit',event=>{event.preventDefault();guard(
   needApi();const epoch=sessionEpoch,isCurrent=()=>epoch===sessionEpoch;$('upload-status').textContent='Đang tải file…';
   let docId;
   try {
-    docId = await uploadPdf(api, $('pdf-file').files[0], fetch, {keepSeparate:keepSeparate.checked});
+    docId = await uploadPdf(api, $('pdf-file').files[0], fetch, {keepSeparate:keepSeparate.checked,isCurrent});
   } catch (error) {
     if (!isCurrent()) return;
     if (error.uploadedDocId) {
@@ -1888,7 +1907,6 @@ async function start(){
   const authDomain=new URL(config.authDomain);if(authDomain.protocol!=='https:')throw new Error('Địa chỉ đăng nhập phải dùng HTTPS.');config.authDomain=authDomain.origin;
   const issuer=`https://cognito-idp.${config.region}.amazonaws.com/${config.userPoolId}`;
   manager=new UserManager({authority:issuer,client_id:config.clientId,redirect_uri:location.origin+'/',post_logout_redirect_uri:location.origin+'/',response_type:'code',scope:'openid email profile',loadUserInfo:false,automaticSilentRenew:true,userStore:new WebStorageStateStore({store:sessionStorage}),stateStore:new WebStorageStateStore({store:sessionStorage}),metadata:{issuer,authorization_endpoint:config.authDomain+'/oauth2/authorize',token_endpoint:config.authDomain+'/oauth2/token',jwks_uri:issuer+'/.well-known/jwks.json',userinfo_endpoint:config.authDomain+'/oauth2/userInfo',revocation_endpoint:config.authDomain+'/oauth2/revoke'}});
-  manager.events.addUserLoaded(user=>{if(!signingOut)state.user=user;});manager.events.addAccessTokenExpired(()=>{manager.stopSilentRenew();clearPrivateState();manager.removeUser().catch(()=>{});notify('Phiên đăng nhập hết hạn. Hãy đăng nhập lại.',true);});
   const query = new URLSearchParams(location.search);
   let callbackFailed = false;
   if (query.has('code') || query.has('error')) {
@@ -1903,8 +1921,19 @@ async function start(){
     const view = typeof saved?.view === 'string' && Object.hasOwn(labels, saved.view) ? saved.view : 'assistant';
     history.replaceState(null, '', location.pathname + (linked ? '#policy/' + linked : '#' + view));
   } else state.user = await manager.getUser();
-  api=createApi(config.apiBase,async()=>{if(state.user?.expired){const epoch=sessionEpoch;const user=await manager.signinSilent();if(epoch!==sessionEpoch)return null;state.user=user;}return state.user?.id_token;},fetch,()=>sessionEpoch);
-  if(state.user){state.profile=await api('/me');signedIn();try{await loadShopProfile();}catch{if(state.user){$('shop-context').textContent='Chưa tải được thông tin shop. Bạn có thể làm mới tại mục Thông tin shop.';$('shop-context').classList.remove('hidden');}}}
+  // Register after the initial load so later events can only update an active session.
+  manager.events.addUserLoaded(user=>{
+    if(state.user&&!signingOut)state.user=user;
+    else manager.removeUser().catch(()=>{});
+  });
+  manager.events.addAccessTokenExpired(expireSession);
+  api=createApi(config.apiBase,apiToken,fetch,()=>sessionEpoch,token=>{
+    if(token===state.user?.id_token)expireSession();
+  });
+  if(state.user){
+    try{state.profile=await api('/me');}catch(error){if(error.status!==401||state.user)throw error;}
+    if(state.user){signedIn();try{await loadShopProfile();}catch{if(state.user){$('shop-context').textContent='Chưa tải được thông tin shop. Bạn có thể làm mới tại mục Thông tin shop.';$('shop-context').classList.remove('hidden');}}}
+  }
   await navigate(location.hash.slice(1)||'assistant',{historyMode:'replace'});
   if (callbackFailed) notify('Đăng nhập chưa hoàn tất hoặc phiên xác thực đã hết hạn. Bạn có thể thử lại.', true);
 }

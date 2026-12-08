@@ -7,7 +7,7 @@ import{build}from'esbuild';
 import{JSDOM,VirtualConsole}from'jsdom';
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const html=await readFile(path.join(root,'index.html'),'utf8');
-const mockAuth=`export const Log={NONE:0,setLevel(){}};export class WebStorageStateStore{};export class UserManager{constructor(){this.events={addUserLoaded(){},addAccessTokenExpired:fn=>window.__expire=fn};}async getUser(){return window.__fixtureUser;}async signinRedirectCallback(){if(window.__callbackFailed)throw new Error('Expired callback');return window.__fixtureUser;}async removeUser(){window.__fixtureUser=null;}async revokeTokens(){}stopSilentRenew(){}async signinRedirect(options){window.__signInRequested=true;window.__signInOptions=options;}}`;
+const mockAuth=`export const Log={NONE:0,setLevel(){}};export class WebStorageStateStore{};export class UserManager{constructor(){this.events={addUserLoaded:fn=>window.__loadUser=user=>{window.__fixtureUser=user;fn(user);},addAccessTokenExpired:fn=>window.__expire=fn};}async getUser(){return window.__fixtureUser;}async signinSilent(){window.__renewAttempted=true;throw new Error('Renewal refused');}async signinRedirectCallback(){if(window.__callbackFailed)throw new Error('Expired callback');return window.__fixtureUser;}async removeUser(){window.__fixtureUser=null;}async revokeTokens(){}stopSilentRenew(){}async signinRedirect(options){window.__signInRequested=true;window.__signInOptions=options;}}`;
 const built=await build({absWorkingDir:root,entryPoints:['src/main.js'],bundle:true,write:false,format:'iife',loader:{'.css':'empty'},plugins:[{name:'unit-auth-only',setup(b){b.onResolve({filter:/^oidc-client-ts$/},()=>({path:'unit-auth',namespace:'unit'}));b.onLoad({filter:/.*/,namespace:'unit'},()=>({contents:mockAuth,loader:'js'}));}}]});
 const script=built.outputFiles[0].text;
 const json=(body,status=200)=>({ok:status>=200&&status<300,status,json:async()=>body});
@@ -23,15 +23,16 @@ const dashboardFixture={
   quota_reservations:[{month:'2026-10',count:null},{month:'2026-11',count:8}],model_id:'global.anthropic.claude-haiku-5-5'},
  health:{api:'responding',queue_depth:null,bedrock:null},retryable_failed_jobs:null,
 };
-async function fixture(t,{admin=false,permissions=admin?staffPermissions:[],guest=false,view='assistant',callback=null,aiAvailable=true,override=()=>undefined,confirm=()=>false}={}){
+async function fixture(t,{admin=false,permissions=admin?staffPermissions:[],guest=false,bootRejected=false,expired=false,view='assistant',callback=null,aiAvailable=true,override=()=>undefined,confirm=()=>false}={}){
  const errors=[];const vc=new VirtualConsole();vc.on('jsdomError',e=>errors.push(e.message));
  const dom=new JSDOM(html,{url:'https://ui.fixture.invalid/'+(callback?'?code=synthetic&state=synthetic':'')+'#'+view,runScripts:'outside-only',virtualConsole:vc});t.after(()=>dom.window.close());
- const w=dom.window;w.__fixtureUser=guest?null:{id_token:'unit-fixture-not-a-jwt',expired:false,profile:{sub:'synthetic-user'}};w.__callbackFailed=callback==='failed';if(callback&&w.__fixtureUser)w.__fixtureUser.state=callback;w.confirm=confirm;w.prompt=()=>null;w.scrollTo=options=>{w.__lastScroll=options;};
+ const w=dom.window;w.__fixtureUser=guest?null:{id_token:'unit-fixture-not-a-jwt',expired,profile:{sub:'synthetic-user'}};w.__callbackFailed=callback==='failed';if(callback&&w.__fixtureUser)w.__fixtureUser.state=callback;w.confirm=confirm;w.prompt=()=>null;w.scrollTo=options=>{w.__lastScroll=options;};
  w.HTMLDialogElement.prototype.showModal=function(){this.setAttribute('open','');};w.HTMLDialogElement.prototype.close=function(){this.removeAttribute('open');};
  const timer=w.setTimeout.bind(w);w.setTimeout=(fn,ms,...args)=>timer(fn,ms===2500?0:ms,...args);
  const calls=[];w.fetch=async(url,options={})=>{
   if(url==='./config.json')return json({apiBase:'https://api.fixture.invalid',clientId:'unit',userPoolId:'unit',region:'ap-southeast-1',authDomain:'https://auth.fixture.invalid'});
   const u=new URL(url);const key=u.pathname;calls.push({key,url:String(url),options});
+  if(bootRejected&&key==='/me')return json({message:'Session rejected'},401);
   const custom=await override(key,options,w,u);if(custom!==undefined)return custom;
   if(key==='/me')return json({email:'unit@example.invalid',permissions,limits:{uploads_per_day:5,questions_per_day:20,tickets_per_day:5},ai_available:aiAvailable});
   if(key==='/shop')return json({configured:false,profile:null,published_at:null});
@@ -47,12 +48,76 @@ async function fixture(t,{admin=false,permissions=admin?staffPermissions:[],gues
   if(key==='/admin/shop')return json({revision:null,current:null,draft:null,updated_at:null,published_at:null});
   throw new Error('Unexpected synthetic route '+key);
  };
- w.eval(script);await until(()=>guest?w.document.querySelector('#guest-welcome:not(.hidden)'):w.document.querySelector('#account-label').textContent==='unit@example.invalid');
- if(!guest)await until(()=>calls.some(c=>c.key==='/shop'));await new Promise(r=>setTimeout(r,5));
+ w.eval(script);await until(()=>guest?w.document.querySelector('#guest-welcome:not(.hidden)'):expired?w.__renewAttempted:bootRejected?calls.some(c=>c.key==='/me'):w.document.querySelector('#account-label').textContent==='unit@example.invalid');
+ if(!guest&&!bootRejected&&!expired)await until(()=>calls.some(c=>c.key==='/shop'));await new Promise(r=>setTimeout(r,5));
  const $=id=>w.document.getElementById(id);return{w,$,calls,errors,click:id=>$(id).click(),nav:view=>w.document.querySelector(`nav [data-view="${view}"]`).click(),submit:id=>$(id).dispatchEvent(new w.Event('submit',{bubbles:true,cancelable:true}))};
 }
 
 test('guest welcome prevents private forms being interactive and directs sign-in without API calls',async t=>{const f=await fixture(t,{guest:true});assert.equal(f.$('guest-welcome').classList.contains('hidden'),false);assert.equal(f.$('question-form').hasAttribute('inert'),true);assert.equal(f.$('delete-account').disabled,true);f.click('guest-signin');await until(()=>f.w.__signInRequested);assert.equal(f.calls.length,0);assert.deepEqual(f.errors,[]);});
+test('a rejected stored session returns to guest and can start sign-in again', async t => {
+  const f = await fixture(t,{bootRejected:true,view:'documents'});
+  await until(()=>f.$('notice').textContent.includes('hết hạn'));
+  assert.equal(f.$('question-form').hasAttribute('inert'),true);
+  assert.equal(f.w.__fixtureUser,null);
+  f.click('guest-signin');
+  await until(()=>f.w.__signInRequested);
+  assert.deepEqual(f.calls.map(c=>c.key),['/me']);
+});
+
+test('a current API 401 clears signed-in data, unlike forbidden document access', async t => {
+  let status=403;
+  const f=await fixture(t,{view:'documents',override:key=>key==='/documents'?json({message:'Denied'},status):undefined});
+  await until(()=>f.$('notice').textContent.includes('không có quyền'));
+  assert.ok(f.w.__fixtureUser);
+  status=401;
+  f.click('refresh-documents');
+  await until(()=>f.$('notice').textContent.includes('hết hạn'));
+  assert.equal(f.w.__fixtureUser,null);
+  assert.equal(f.$('question-form').hasAttribute('inert'),true);
+  assert.equal(f.$('refresh-documents').disabled,true);
+});
+
+test('a denied old token does not clear a renewed session, and renewal cannot revive an expired session',async t=>{
+  let release;
+  let hold=false;
+  const f=await fixture(t,{view:'documents',override:key=>{
+    if(key==='/documents'&&hold)return new Promise(resolve=>{release=resolve;});
+  }});
+  await until(()=>f.calls.some(c=>c.key==='/documents'));
+  hold=true;
+  f.click('refresh-documents');
+  await until(()=>release);
+  const renewed={...f.w.__fixtureUser,id_token:'renewed-fixture'};
+  f.w.__loadUser(renewed);
+  release(json({message:'Old token rejected'},401));
+  await until(()=>!f.$('refresh-documents').disabled);
+  assert.equal(f.w.__fixtureUser,renewed);
+  f.w.__expire();
+  f.w.__loadUser(renewed);
+  assert.equal(f.w.__fixtureUser,null);
+  assert.equal(f.$('question-form').hasAttribute('inert'),true);
+});
+
+test('guest navigation is usable after a view request expires the session', async t=>{
+  const f=await fixture(t,{view:'shop',override:key=>key==='/documents'?json({message:'Expired'},401):undefined});
+  f.nav('documents');
+  await until(()=>f.w.__fixtureUser===null);
+  const tab=f.w.document.querySelector('nav [data-view="documents"]');
+  await until(()=>!tab.disabled);
+  f.nav('assistant');
+  await until(()=>f.w.location.hash==='#assistant');
+  f.nav('documents');
+  await until(()=>f.w.location.hash==='#documents');
+  assert.equal(f.$('refresh-documents').disabled,true);
+});
+
+test('expired startup state with refused renewal falls back to guest before a protected request',async t=>{
+  const f=await fixture(t,{expired:true});
+  await until(()=>f.w.__fixtureUser===null);
+  assert.equal(f.calls.length,0);
+  f.click('guest-signin');
+  await until(()=>f.w.__signInRequested);
+});
 test('administrator tabs preserve form state and support keyboard navigation',async t=>{const f=await fixture(t,{admin:true,view:'admin'});await until(()=>f.calls.some(c=>c.key==='/admin/shop'));f.click('admin-tab-shop');assert.equal(f.$('admin-panel-shop').classList.contains('hidden'),false);const field=f.$('shop-shop_name');field.value='Unsent synthetic shop';field.dispatchEvent(new f.w.Event('input',{bubbles:true}));f.click('admin-tab-support');f.click('admin-tab-shop');assert.equal(field.value,'Unsent synthetic shop');f.$('admin-tab-shop').dispatchEvent(new f.w.KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true}));assert.equal(f.$('admin-tab-quality').getAttribute('aria-selected'),'true');assert.deepEqual(f.errors,[]);});
 test('customer cannot open administrator workspace via a direct hash',async t=>{const f=await fixture(t,{view:'admin'});await until(()=>f.$('view-label').textContent==='Tài khoản');assert.equal(f.w.location.hash,'#account');assert.equal(f.calls.some(c=>c.key.startsWith('/admin/')),false);});
 test('support operators open the queue without fetching other administration areas', async t=>{
@@ -149,6 +214,25 @@ test('a late document list cannot replace the latest refresh',async t=>{let firs
 
 test('failed PDF validation clears the loading claim and releases the upload control',async t=>{const f=await fixture(t,{view:'documents'});f.submit('upload-form');await until(()=>f.$('notice').textContent.includes('Chọn PDF'));assert.ok(f.$('upload-status').textContent.includes('Chưa xác nhận'));assert.equal(f.$('upload-button').disabled,false);assert.equal(f.$('upload-button').hasAttribute('aria-busy'),false);assert.equal(f.calls.some(c=>c.key==='/documents/upload-session'),false);});
 test('PDF completion announces readiness after token-free storage upload',async t=>{const f=await fixture(t,{view:'documents',override:(key,o)=>key==='/documents/upload-session'?json({doc_id:'owned',s3_key:'quarantine/owned/document',upload_url:'https://storage.fixture.invalid/upload-object',upload_fields:{key:'quarantine/owned/document'}}):key==='/upload-object'?(assert.equal(o.headers?.Authorization,undefined),json({})):key==='/documents/submit'?json({doc_id:'owned',status:'pending'}):key==='/documents/owned/status'?json({title:'Synthetic PDF',status:'processed'}):undefined});Object.defineProperty(f.$('pdf-file'),'files',{configurable:true,value:[new f.w.File(['synthetic'],'test.pdf',{type:'application/pdf'})]});f.submit('upload-form');await until(()=>f.$('upload-status').textContent.includes('PDF đã sẵn sàng'));await until(()=>!f.$('upload-button').disabled);assert.ok(f.calls.some(c=>c.key==='/upload-object'));});
+test('terminal processing failure is shown and manual refresh never submits a second time',async t=>{
+  let failed=false;
+  const f=await fixture(t,{view:'documents',override:(key)=>{
+    if(key==='/documents/upload-session')return json({doc_id:'owned',s3_key:'quarantine/owned/document',upload_url:'https://storage.fixture.invalid/upload-object',upload_fields:{key:'quarantine/owned/document'}});
+    if(key==='/upload-object')return json({});
+    if(key==='/documents/submit')return json({doc_id:'owned',status:'pending'});
+    if(key==='/documents/owned/status'){failed=true;return json({status:'failed',error_code:'ocr_no_text'});}
+    if(key==='/documents'&&failed)return json({documents:[{doc_id:'owned',filename:'Scanned.pdf',status:'failed',error_code:'ocr_no_text'}]});
+  }});
+  Object.defineProperty(f.$('pdf-file'),'files',{value:[new f.w.File(['synthetic'],'test.pdf',{type:'application/pdf'})]});
+  f.submit('upload-form');
+  await until(()=>f.$('upload-status').textContent.includes('OCR không đọc được chữ'));
+  await until(()=>f.$('documents-list').textContent.includes('Không xử lý được'));
+  assert.doesNotMatch(f.$('documents-list').textContent,/Hỏi từ PDF này|Sẵn sàng/);
+  const before=f.calls.filter(call=>call.key==='/documents').length;
+  f.click('refresh-documents');
+  await until(()=>f.calls.filter(call=>call.key==='/documents').length>before);
+  assert.equal(f.calls.filter(call=>call.key==='/documents/submit').length,1);
+});
 for (const failingRefresh of [1, 2]) {
   test(`PDF status survives failed library refresh ${failingRefresh} after submit`, async t => {
     let submitted = false;
