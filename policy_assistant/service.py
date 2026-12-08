@@ -341,7 +341,7 @@ class Service:
                 return {"doc_id": doc_id, "status": "deleting"}
             if doc["status"] == "processing" and int(doc.get("lease_until", 0)) > int(time.time()):
                 raise Problem(409, "Processing is in progress; retry deletion shortly")
-            self.docs.update_item(Key={"doc_id": doc_id}, UpdateExpression="SET #s=:deleting, updated_at=:now, dispatch_id=:dispatch", ConditionExpression="owner_id=:owner AND #s<>:deleted AND (#s<>:processing OR lease_until<=:clock)", ExpressionAttributeNames={"#s": "status"}, ExpressionAttributeValues={":owner": owner, ":deleting": "deleting", ":deleted": "deleted", ":processing": "processing", ":clock": int(time.time()), ":now": now(), ":dispatch": uuid4().hex})
+            self.docs.update_item(Key={"doc_id": doc_id}, UpdateExpression="SET #s=:deleting, updated_at=:now, dispatch_id=:dispatch REMOVE lease_until, job_id", ConditionExpression="owner_id=:owner AND #s<>:deleted AND (#s<>:processing OR attribute_not_exists(lease_until) OR lease_until<=:clock)", ExpressionAttributeNames={"#s": "status"}, ExpressionAttributeValues={":owner": owner, ":deleting": "deleting", ":deleted": "deleted", ":processing": "processing", ":clock": int(time.time()), ":now": now(), ":dispatch": uuid4().hex})
             return {"doc_id": doc_id, "status": "deleting"}
         raise Problem(405, "Method not allowed")
 

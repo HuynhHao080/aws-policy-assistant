@@ -1,60 +1,30 @@
-# Policy Assistant
+# PolicyOS AI
 
-A public, self-service AWS application for private PDF libraries, lexical retrieval, source-cited AI answers, conversation history, and administration of shared policies. The interface is in Vietnamese. Runtime: Python 3.12; deployment: AWS SAM; browser authentication: Cognito authorization code + PKCE.
+PolicyOS AI is a Vietnamese-language AWS application that helps a shop answer warranty, refund and delivery questions from published policies or a customer's private PDFs. Readers can inspect the cited page and its surrounding context. The public demo uses fictional shop content.
 
-Published application: [Policy Assistant](https://djreo5eptvwk5.cloudfront.net/). Deployment and acceptance evidence: [verification report](docs/haiku55-migration.md). The owner has confirmed registration and administrator access; the SNS subscription was confirmed.
+**Release R7-RC2 · Deployed · Partial production acceptance · Ready for handover.** The deployment and public smoke were recorded on 8 December 2026 ICT. [Public demo](https://djreo5eptvwk5.cloudfront.net/) · [Public health endpoint](https://ctgt5w6emf.execute-api.ap-southeast-1.amazonaws.com/Prod/health)
 
-Current handover: [feature inventory](docs/FEATURE-STATUS.md), [support guide](docs/HUONG-DAN-HO-TRO.md) and [support collaboration release verification](docs/support-team-verification.md). Support is consented and in-app; administrators cannot access private customer PDFs. AI questions can use shared policies, selected PDFs or both.
+## What the application does
 
-Support collaboration: self-claim/release, explicit handover reasons, bounded staff-only notes and assignment filters. Customer DTOs/exports and AI retrieval exclude the internal workspace. [Workflow and privacy boundaries](docs/HUONG-DAN-PHOI-HOP-HO-TRO.md).
+- Cognito manages sign-up, account recovery and authorization code with PKCE. API Gateway validates JWTs and Lambda checks application roles and resource ownership. Tenant isolation applies to document metadata, text, download, deletion, retrieval and saved conversations.
+- Users upload PDFs directly to private S3 through a presigned POST. The optional strict API binds the exact S3 VersionId and SHA-256 before processing. DynamoDB Streams dispatches work to SQS. A worker calls an isolated text parser or asynchronous Textract for eligible image-only pages. EventBridge schedules recovery every minute.
+- The system ranks authorized passages with lexical retrieval over words and phrases. It sends selected excerpts to Amazon Bedrock in AI mode and validates source IDs, versions and citations. The interface also offers extractive source lookup without a model call. Global Claude Haiku 5.5 can process inference outside Singapore.
+- Customers can reopen sources and conversation history and request support. Authorized staff can publish shared policies with revisions and validity controls. Private PDFs remain owner-scoped. The account-deletion workflow removes private records and document versions asynchronously.
 
-Policy validity: inclusive Vietnam business dates, administrator filters and final cited-source revalidation prevent scheduled/expired/changed policy snapshots from being saved as current answers. [Operator guide and reproducible demo](docs/HUONG-DAN-HIEU-LUC-CHINH-SACH.md). No scheduler or additional AWS service is required.
+## AWS architecture
 
-- Practical support triage: customer category/order reference, staff-only priority, combined exact filters, revision checks and monthly usage. References are unverified input; no automatic refund/order integration.
+| Layer | Services and responsibilities |
+|---|---|
+| Application and identity | CloudFront with Origin Access Control, private frontend S3 origin, Cognito, API Gateway HTTP API and Python 3.12 Lambda |
+| Document processing | Private versioned S3, DynamoDB, Streams, dispatcher, SQS, worker, isolated PDF Parser and Textract |
+| Answers | Lexical retrieval and source validation in Lambda, Bedrock generation in AI mode, DynamoDB history |
+| Operations | EventBridge recovery, distinct dispatch and document DLQs, CloudWatch logs and alarms, SNS, CloudTrail Event History and AWS Budgets |
 
-- Shop contact configuration: separate administrator drafts, explicit publication/withdrawal, customer contact page and revision/audit protection. [Operator guide](docs/HUONG-DAN-CAU-HINH-SHOP.md).
+Stack `policy-assistant` in `ap-southeast-1` reached `UPDATE_COMPLETE` at 16:25:42 ICT. The API and Worker ran RC2 and four Lambda functions retained QUEST 15 code. Readback preserved 68/68 physical identities and found 57 routes, 57 integrations and 56 protected routes. CloudFront public smoke passed 12/12 and the health response was HTTP 200 with `status=healthy`.
 
-V1 handover and operating boundaries: [RELEASE-V1.md](docs/RELEASE-V1.md). Administrator tabs: overview, policies, support, shop information, quality and audit.
+## Local reproduction and deployment
 
-New quality extension: structured private feedback, aggregate-only quality dashboard and JSON report. [FCAJ readiness and actual worklog handoff](docs/fcaj/READINESS.md).
-
-The separate internship worklog includes a [current bilingual proposal](https://huynhhao080.github.io/aws-internship-worklog/vi/2-proposal/currentsolution/), primary-release guides, demo plan, cost inputs and sanitized evidence. [Proposal and worklog verification](docs/fcaj/PROPOSAL-VERIFICATION-2026-11-06.md). These updates preserve historical results and do not establish personal attendance, published blogs or FCAJ eligibility.
-
-## Functional scope
-
-- Cognito self-registration, email confirmation, sign-in, password recovery and sign-out through hosted login. The frontend never asks users to paste JWTs.
-- Owner-scoped document upload, pagination, renaming, processing status, download and permanent deletion of all source/extraction versions.
-- PDF text extraction, with asynchronous Textract OCR for scanned PDFs. Limits: 10 MiB, 100 text pages or 10 scanned pages per file; encrypted and malformed PDFs fail explicitly.
-- Ranked lexical retrieval over extracted text and approved policies. Selected PDF IDs are re-authorized before content is read.
-- Claude Haiku 5.5 returns an answer and source IDs. The backend validates citations, checks published policy validity and stores history.
-- Owner-scoped history with 30-day expiry, per-entry deletion and JSON export.
-- Confirmed account deletion blocks access first, purges private object versions/history/support requests, then removes the Cognito identity asynchronously.
-- An `administrators` Cognito group controls shared-policy publication/deletion and a transactionally recorded audit log. The admin UI does not expose customer PDF contents.
-- PDF parsing runs in an isolated Lambda with logging-only IAM permissions; it receives a short-lived URL to the current input and returns a validated bounded text result.
-- Durable processing: a DynamoDB stream dispatches persisted work to SQS; duplicate delivery is safe; worker failures retry; scheduled recovery repairs stalled work; dead-letter and HTTP 5xx alarms are configured.
-- Private S3 origins, CloudFront HTTPS hosting, content security headers, versioned documents, DynamoDB recovery, bounded log retention, usage quotas and a monthly AWS budget notification.
-
-The sole model is Global Claude Haiku 5.5 (`global.anthropic.claude-haiku-5-5`), called from Singapore. Global inference may process the question and selected excerpts in other AWS Regions. PDF text is ranked locally and Textract OCR runs in Singapore. [Model cutover report](docs/haiku55-migration.md).
-
-## Budget and limits
-
-The requested operating budget is USD 30–50/month. Defaults intentionally target a small public launch:
-
-| Operation | Per account | Whole application |
-|---|---|---|
-| Support request creation | 5/day | 200/month |
-| PDF upload attempts | 5/day | 300/month |
-| AI question attempts | 20/day | 2,000/month |
-| Authenticated application requests | 1,000/day | 100,000/month |
-| Public registration attempts | — | 100/month, 1,000 lifetime |
-
-Reservations are atomic. Retries and failed attempts may consume a reservation. Daily/monthly periods use UTC; signup lifetime counters do not expire. These limits are starting settings, not paid subscription tiers. Administrators can inspect monthly totals; changing limits is an operator deployment decision.
-
-AWS Budgets notifications fire at 50%, 80% and 100% of USD 50. The budget covers the AWS account, not only this stack. SNS email subscriptions require confirmation. Alerts are not an automatic billing cap: traffic, stored data, other account resources, tax and regional pricing can still affect the bill. Consult [AWS Bedrock pricing](https://aws.amazon.com/bedrock/pricing/), [Textract pricing](https://aws.amazon.com/textract/pricing/) and [Cognito pricing](https://aws.amazon.com/cognito/pricing/).
-
-## Development and verification
-
-For a clean source review ZIP and Windows Python3.12/SAM setup, see [source handover and local reproduction](docs/reproducibility/README.md). The export excludes actual frontend configuration, authentication artifacts, generated dependencies and Git history.
+Use Python 3.12, Node.js/npm and AWS SAM CLI in a clean checkout. Keep generated dependencies and actual runtime configuration local. The following commands describe reproduction and were not run in the final handover.
 
 ```powershell
 python -m pip install -r policy_assistant/requirements.txt -r tests/requirements.txt
@@ -64,58 +34,21 @@ npm test --prefix frontend
 python -m pytest tests -q
 sam validate --lint --region ap-southeast-1
 sam build
-python -m http.server 8080 --bind 127.0.0.1 --directory frontend/dist
 ```
 
-Use Python 3.12 for the Lambda-runtime test pass. Tests use mocked AWS services; deployed integration tests skip unless `AWS_SAM_STACK_NAME` is explicitly set. Protected policy tests also require `POLICY_ASSISTANT_ID_TOKEN` to be set privately. Data-specific read-only tests use explicit `POLICY_ASSISTANT_TEST_POLICY_ID` and `POLICY_ASSISTANT_TEST_KEYWORD`. The historical `scripts/smoke_live.py --ocr` scenario targets the earlier administrator-group release. See [Phase 1 rollout requirements](docs/security/authorization.md#rollout-and-remaining-boundaries) for role-aware acceptance.
+For an authorized environment, configure an AWS profile and environment-specific stack parameters. Review `template.yaml`, artifact hashes and rollback references before preparing a CloudFormation Change Set. Pin Lambda artifacts by S3 VersionId. Review the Change Set before execution. Publish fingerprinted frontend assets before the index, with environment-specific config kept separate. [Source and reproducibility guides](https://github.com/HuynhHao080/aws-policy-assistant) · [Bilingual workshop](https://huynhhao080.github.io/aws-internship-worklog/)
 
-The compiled frontend reads public configuration from `config.json`; `frontend/config.example.json` is deliberately unconfigured. An unconfigured preview shows a connection notice and disables sign-in. Real authentication requires a deployed user pool and a registered callback URL. Local callback: `http://localhost:8080/`, not a nested source path.
+## Recorded tests and limitations
 
-`frontend/package-lock.json` locks browser dependencies. Fonts are self-hosted with their OFL license. The production browser has no CDN script or remote-font dependency. Tokens are held in browser session storage by oidc-client-ts and sent only to the configured API; a strict CSP and plain-text rendering reduce injection exposure. Do not add untrusted scripts to this origin.
+| Evidence | Result |
+|---|---|
+| Offline regression | Backend 637 PASS and 11 live SKIP. Frontend 138 PASS. Golden RAG 13/13. |
+| Offline QA | Integrated 250 PASS and final focused 28 PASS. A single mock campaign counted 119 submissions, six synthetic responses and terminal cleanup for four PDFs and two accounts. These suites can overlap. |
+| Historical live R6 | Profile B 11/13 verified. E2 failed grounding and X2 failed final source attribution. English OCR recognized 2/2 pages on the improved 300-DPI fixture. O1 failed answer acceptance, O2 was unexecuted and Vietnamese OCR missed on the exploratory fixture. |
+| R7-RC2 | Six targeted AI API cases, the authenticated production browser journey and ordinary UI upload remain unverified. The API-only campaign was closed because of runner scope and cleanup recovery limits. |
 
-## Update the existing AWS project
+Public demonstration can show the guest screen and replay the recorded R6 evidence for F1, 30 days on page 1, and C1, seven business days on page 2. Runtime delivery to both DLQs, execution of scheduled recovery and receipt of SNS email remain unverified for the release. After a hard Worker timeout, Recovery can replace `dispatch_id` before SQS redelivery, affecting the terminal DLQ signal. AWS Budgets alerts can be delayed. Use the account's billing records for actual cost.
 
-The current stack is `policy-assistant` in `ap-southeast-1`. Review `docs/production-runbook.md` before executing a release. Build before preparing a change set.
+## Author
 
-```powershell
-python scripts/deploy_release.py prepare --notification-email YOUR_ALERT_EMAIL
-python scripts/deploy_release.py inspect
-# Execute only the reviewed immutable change set:
-python scripts/deploy_release.py execute
-python scripts/deploy_release.py status
-```
-
-When the existing metadata table has neither new index, preparation generates an `index-migration` phase adding only `OwnerCreatedAt`, with recovery scheduling disabled. After it completes, prepare/inspect/execute again: the `final` phase adds `StatusUpdatedAt` and enables recovery. DynamoDB permits one GSI addition per table update. Only publish the frontend after both indexes are active:
-
-```powershell
-python scripts/deploy_release.py publish
-```
-
-The release helper packages the verified build, rejects stale runtime modules, records artifact hashes and refuses removal/replacement of data-bearing tables, buckets, user pools or queues. It assumes this project's existing SAM managed artifact bucket. A fresh environment can use `sam deploy --guided`; existing fixed table names assume one copy per account/region. Do not execute a fresh stack against those names without reviewing conflicts.
-
-The rollout does not guess owners for historical metadata. Existing objects under `uploads/` are retained; only the new `quarantine/` prefix has two-day temporary cleanup. Old metadata without a verifiable owner stays inaccessible. Legacy policy rows are hidden until an administrator explicitly publishes actual customer content. Do not present the original sample policies as real business rules.
-
-## Assigning a staff role
-
-After the Cognito role groups exist, register and confirm the staff email. An authorized AWS operator can assign one role per invocation. For example, this grants aggregate metrics access:
-
-```powershell
-python scripts/bootstrap_admin.py --email OWNER_EMAIL --group organization-admins
-```
-
-The helper requires an explicit group from the [permission matrix](docs/security/authorization.md) and an active, confirmed account. Sign out and in again after the group grant.
-
-## Main files
-
-- `policy_assistant/app.py`: gateway routing and existing policy search.
-- `service.py`, `pipeline.py`, `pdf_parser.py`, `assistant.py`, `signup.py` inside `policy_assistant/`: application, processing, grounded generation, signup limits.
-- `frontend/src/`: production interface and authenticated API client.
-- `template.yaml`: AWS infrastructure and role permissions.
-- `scripts/deploy_release.py`, `scripts/bootstrap_admin.py`: repeatable release and owner setup.
-- `docs/api-contract.md`, `docs/production-runbook.md`, `docs/haiku55-migration.md`: current behavior, operations and actual evidence.
-
-Older internship reports and roadmaps describe historical snapshots. The current verification report is authoritative for what has actually been tested; it does not equate a local test pass with successful public operation.
-
-Canonical working repository: `C:\Users\accli\Documents\Project\policy-assistant`. See [working location](docs/WORKING-LOCATION.md) and [current model verification](docs/haiku55-migration.md). Vietnamese usage guide: [Hướng dẫn vận hành](docs/HUONG-DAN-VAN-HANH.md).
-
-Administrator workflow: [Vietnamese guide](docs/HUONG-DAN-QUAN-TRI.md), [current release evidence](docs/admin-verification.md). Drafts are separate from published policies; publication is explicit, archive is reversible, and revision checks prevent stale writes. Production frontend builds use fingerprinted assets to keep previous HTML compatible during deployment.
+**Huỳnh Nhựt Hào** · DNTU · AWS First Cloud Journey internship project. [GitHub profile](https://github.com/HuynhHao080)

@@ -1,6 +1,7 @@
 import base64
 import io
 import json
+import time
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
@@ -298,8 +299,17 @@ def test_ocr_page_limit_prevents_unbounded_cost(services):
     assert request(f"/documents/{data['doc_id']}/status")[1]["error_code"] == "ocr_page_limit"
 
 
-def test_account_deletion_blocks_access_and_removes_objects_history_and_identity(services, monkeypatch):
+@pytest.mark.parametrize("lease", ["processed", "missing", "expires-now", "active"])
+def test_account_deletion_blocks_access_and_removes_objects_history_and_identity(services, monkeypatch, lease):
     data = ready(services)
+    if lease != "processed":
+        clock = int(time.time())
+        monkeypatch.setattr("time.time", lambda: clock)
+        metadata = services[0].get_item(Key={"doc_id": data["doc_id"]})["Item"]
+        metadata.update(status="processing", job_id="stale-worker")
+        if lease != "missing":
+            metadata["lease_until"] = clock + int(lease == "active")
+        services[0].put_item(Item=metadata)
     cognito = boto3.client("cognito-idp", region_name="ap-southeast-1")
     pool = cognito.create_user_pool(PoolName="TestAccounts")["UserPool"]["Id"]
     cognito.admin_create_user(UserPoolId=pool, Username="alice", MessageAction="SUPPRESS")
@@ -312,7 +322,12 @@ def test_account_deletion_blocks_access_and_removes_objects_history_and_identity
     assert request("/account/delete", "POST", data={"confirmation": "DELETE"}, claims={"cognito:username": "alice"})[1]["status"] == "deleting"
     assert services[0].get_item(Key={"doc_id": "account-alice"})["Item"]["dispatch_id"] == job["dispatch_id"]
     assert request("/me")[0] == 410
+    if lease == "active":
+        assert run_worker("account-alice")["batchItemFailures"]
+        assert services[0].get_item(Key={"doc_id": data["doc_id"]})["Item"]["job_id"] == "stale-worker"
+        monkeypatch.setattr("time.time", lambda: clock + 1)
     assert run_worker("account-alice") == {"batchItemFailures": []}
+    assert "job_id" not in services[0].get_item(Key={"doc_id": data["doc_id"]})["Item"]
     assert request(f"/documents/{data['doc_id']}/status")[0] == 410
     assert history.query(KeyConditionExpression=boto3.dynamodb.conditions.Key("owner_id").eq("alice"))["Items"] == []
     with pytest.raises(cognito.exceptions.UserNotFoundException):

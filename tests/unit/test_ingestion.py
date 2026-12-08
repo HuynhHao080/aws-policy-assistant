@@ -7,7 +7,7 @@ from threading import Barrier, Lock
 from unittest.mock import Mock, patch
 
 import pytest
-from botocore.exceptions import EndpointConnectionError
+from botocore.exceptions import ClientError, EndpointConnectionError, ReadTimeoutError
 
 from policy_assistant import app, ingestion, pipeline
 from tests.unit.pdf_fixture import pdf_bytes
@@ -169,7 +169,11 @@ def test_live_lease_stale_message_and_bounded_retry(services, caplog):
         generation = row(services, doc_id)["dispatch_id"]
         assert work(doc_id, generation)["batchItemFailures"]
         assert work(doc_id, generation)["batchItemFailures"]
-        assert work(doc_id, generation) == work(doc_id, generation) == {"batchItemFailures": []}
+        assert work(doc_id, generation) == work(doc_id, generation) == {
+            "batchItemFailures": [{"itemIdentifier": "synthetic-message"}],
+        }
+        assert work(doc_id, "stale") == {"batchItemFailures": []}
+        assert work(doc_id) == {"batchItemFailures": [{"itemIdentifier": "synthetic-message"}]}
         assert parse.call_count == 3
     record = row(services, doc_id)
     assert record["status"] == "failed" and record["error_code"] == "processing_retry_limit"
@@ -196,6 +200,155 @@ def test_worker_reclaims_processing_document_without_lease(services):
     assert row(services, doc_id)["status"] == "processed"
     assert work(doc_id, generation) == {"batchItemFailures": []}
     assert row(services, doc_id)["attempts"] == 1
+
+
+def test_permanent_pdf_failure_is_acknowledged_without_reprocessing(services):
+    session = upload(services, pdf_bytes())
+    doc_id = session["doc_id"]
+    assert submit(session)[0] == 200
+    generation = row(services, doc_id)["dispatch_id"]
+    with patch.object(pipeline, "parse_document", side_effect=pipeline.Problem(422, "invalid_pdf")) as parse:
+        assert work(doc_id, generation) == work(doc_id, generation) == {"batchItemFailures": []}
+        parse.assert_called_once()
+    assert row(services, doc_id)["error_code"] == "invalid_pdf"
+
+
+@pytest.mark.parametrize("lease", ["missing", "active", "expires-now"])
+def test_owner_deletion_uses_recovery_lease_boundary(services, monkeypatch, lease):
+    session = upload(services, pdf_bytes())
+    doc_id = session["doc_id"]
+    assert submit(session)[0] == 200
+    original = row(services, doc_id)
+    clock = int(time.time())
+    monkeypatch.setattr(time, "time", lambda: clock)
+    changes = {**original, "status": "processing", "job_id": "stale-worker"}
+    if lease != "missing":
+        changes["lease_until"] = clock + (1 if lease == "active" else 0)
+    services[0].put_item(Item=changes)
+    assert request(f"/documents/{doc_id}", "DELETE", owner="bob")[0] == 404
+    status, _ = request(f"/documents/{doc_id}", "DELETE")
+    if lease == "active":
+        assert status == 409 and row(services, doc_id)["status"] == "processing"
+    else:
+        assert status == 200 and row(services, doc_id)["status"] == "deleting"
+        assert "job_id" not in row(services, doc_id)
+        assert work(doc_id, original["dispatch_id"]) == {"batchItemFailures": []}
+        assert row(services, doc_id)["status"] == "deleting"
+        assert work(doc_id, row(services, doc_id)["dispatch_id"]) == {"batchItemFailures": []}
+        assert row(services, doc_id)["status"] == "deleted"
+
+
+def test_expired_worker_cannot_restore_pending_after_deletion_takes_ownership(services):
+    session = upload(services, pdf_bytes())
+    doc_id = session["doc_id"]
+    assert submit(session)[0] == 200
+    generation = row(services, doc_id)["dispatch_id"]
+
+    def fail_after_deletion(*args):
+        services[0].update_item(Key={"doc_id": doc_id}, UpdateExpression="REMOVE lease_until")
+        assert request(f"/documents/{doc_id}", "DELETE")[0] == 200
+        raise RuntimeError("simulated provider timeout after lease expiry")
+
+    with patch.object(pipeline, "parse_document", side_effect=fail_after_deletion):
+        assert work(doc_id, generation) == {"batchItemFailures": []}
+    assert row(services, doc_id)["status"] == "deleting"
+    assert row(services, doc_id)["dispatch_id"] != generation
+
+
+@pytest.mark.parametrize("delete_during", ["parsing", "output_writes", "cleanup_error", "ambiguous_put",
+                                           "pending_delete", "account_delete"])
+def test_worker_does_not_leave_output_versions_after_deletion(services, monkeypatch, delete_during):
+    session = upload(services, pdf_bytes())
+    doc_id = session["doc_id"]
+    assert submit(session)[0] == 200
+    generation = row(services, doc_id)["dispatch_id"]
+    service = app._service()
+    s3 = services[1]
+    service._clients["s3"] = s3
+    monkeypatch.setattr(app, "_service", lambda: service)
+    if delete_during == "account_delete":
+        service._clients["cognito-idp"] = Mock()
+        monkeypatch.setenv("USER_POOL_ID", "offline-test-pool")
+    parse = pipeline.parse_document
+    put = s3.put_object
+    delete = s3.delete_objects
+    fail_cleanup = False
+
+    def complete_deletion():
+        services[0].update_item(Key={"doc_id": doc_id}, UpdateExpression="REMOVE lease_until")
+        if delete_during == "account_delete":
+            assert request("/account/delete", "POST", data={"confirmation": "DELETE"}, claims={"cognito:username": "alice"})[0] == 200
+            assert work("account-alice") == {"batchItemFailures": []}
+        else:
+            assert request(f"/documents/{doc_id}", "DELETE")[0] == 200
+            if delete_during == "pending_delete":
+                pipeline.purge_files(service, doc_id)
+                return
+            assert work(doc_id, row(services, doc_id)["dispatch_id"]) == {"batchItemFailures": []}
+        assert row(services, doc_id)["status"] == "deleted"
+
+    def delete_then_return(*args):
+        result = parse(*args)
+        complete_deletion()
+        return result
+
+    def delete_before_put(**kwargs):
+        nonlocal fail_cleanup
+        if kwargs["Key"].endswith("/extraction.json"):
+            complete_deletion()
+            if delete_during == "cleanup_error":
+                fail_cleanup = True
+            if delete_during in {"ambiguous_put", "pending_delete", "account_delete"}:
+                raise ReadTimeoutError(endpoint_url="https://storage.fixture.invalid")
+        return put(**kwargs)
+
+    def fail_cleanup_once(**kwargs):
+        nonlocal fail_cleanup
+        if fail_cleanup:
+            fail_cleanup = False
+            return {"Errors": [{"Code": "ServiceUnavailable"}]}
+        return delete(**kwargs)
+
+    if delete_during == "parsing":
+        monkeypatch.setattr(pipeline, "parse_document", delete_then_return)
+    else:
+        monkeypatch.setattr(s3, "put_object", delete_before_put)
+        monkeypatch.setattr(s3, "delete_objects", fail_cleanup_once)
+    if delete_during in {"cleanup_error", "ambiguous_put", "pending_delete", "account_delete"}:
+        assert work(doc_id, generation)["batchItemFailures"]
+        if delete_during == "pending_delete":
+            assert row(services, doc_id)["status"] == "deleting"
+            assert work(doc_id, row(services, doc_id)["dispatch_id"]) == {"batchItemFailures": []}
+        if delete_during != "cleanup_error":
+            # An S3 PUT may appear after the first sweep, even though its client timed out.
+            put(Bucket="test-policy-documents", Key=f"documents/{doc_id}/extraction.json", Body=b"late synthetic output")
+    assert work(doc_id, generation) == {"batchItemFailures": []}
+    assert row(services, doc_id)["status"] == "deleted"
+    versions = s3.list_object_versions(Bucket="test-policy-documents", Prefix=f"documents/{doc_id}/")
+    assert not versions.get("Versions") and not versions.get("DeleteMarkers")
+
+
+def test_committed_outputs_survive_conditional_error_after_lost_confirmation(services, monkeypatch):
+    raw = pdf_bytes()
+    session = upload(services, raw)
+    assert submit(session)[0] == 200
+    doc_id = session["doc_id"]
+    generation = row(services, doc_id)["dispatch_id"]
+    update = app.document_table.update_item
+
+    def lose_commit_reply(**kwargs):
+        result = update(**kwargs)
+        if kwargs["ExpressionAttributeValues"].get(":processed") == "processed":
+            raise ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem")
+        return result
+
+    monkeypatch.setattr(app.document_table, "update_item", lose_commit_reply)
+    assert work(doc_id, generation) == {"batchItemFailures": []}
+    saved = row(services, doc_id)
+    assert saved["status"] == "processed"
+    pdf = services[1].get_object(Bucket="test-policy-documents", Key=saved["source_key"], VersionId=saved["source_version"])
+    assert pdf["Body"].read() == raw
+    assert request(f"/documents/{doc_id}/text")[0] == 200
 
 
 def test_worker_reads_pinned_bytes_and_hashless_legacy_submissions_still_work(services):

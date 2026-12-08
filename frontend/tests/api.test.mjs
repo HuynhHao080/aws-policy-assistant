@@ -60,3 +60,53 @@ test('a response from a signed-out session cannot repopulate private UI',async()
   const api=createApi('https://api.example.test',async()=>'token',async()=>{generation++;return{ok:true,status:200,json:async()=>({answer:'private'})};},()=>generation);
   await assert.rejects(api('/ask'),error=>error.status===401);
 });
+test('logout while obtaining a token stops the request before transmission',async()=>{
+  let generation=0;
+  let called=false;
+  const api=createApi('https://api.example.test',async()=>{generation++;return 'old-token';},async()=>{called=true;},()=>generation);
+  await assert.rejects(api('/documents'),error=>error.status===401);
+  assert.equal(called,false);
+});
+
+test('an old 401 cannot invalidate the current session',async()=>{
+  let generation=0;
+  let invalidations=0;
+  const api=createApi('https://api.example.test',async()=>'old-token',async()=>{
+    generation++;
+    return {ok:false,status:401,json:async()=>({message:'Expired'})};
+  },()=>generation,()=>invalidations++);
+  await assert.rejects(api('/documents'),error=>error.status===401);
+  assert.equal(invalidations,0);
+});
+
+test('an expired presigned POST must not submit, and a manual upload obtains a fresh session',async()=>{
+  const calls=[];
+  let sessions=0;
+  const api=async(path,{body})=>{
+    calls.push(path);
+    if(path.endsWith('upload-session')){
+      const id='doc-'+(++sessions);
+      return {doc_id:id,s3_key:`quarantine/${id}/document`,upload_url:'https://storage.fixture.invalid',upload_fields:{key:id}};
+    }
+    assert.equal(body.doc_id,'doc-2');
+    return {doc_id:body.doc_id,status:'pending'};
+  };
+  const file=new File(['%PDF-1.4'],'test.pdf',{type:'application/pdf'});
+  await assert.rejects(uploadPdf(api,file,async()=>({ok:false,status:403})),/403/);
+  assert.deepEqual(calls,['/documents/upload-session']);
+  assert.equal(await uploadPdf(api,file,async()=>({ok:true,status:204})),'doc-2');
+  assert.deepEqual(calls,['/documents/upload-session','/documents/upload-session','/documents/submit']);
+});
+
+test('an upload finishing after session expiration never sends submit',async()=>{
+  let current=true;
+  const calls=[];
+  const api=async path=>{
+    calls.push(path);
+    return {doc_id:'doc-1',s3_key:'quarantine/doc-1/document',upload_url:'https://storage.fixture.invalid',upload_fields:{key:'doc-1'}};
+  };
+  const file=new File(['%PDF-1.4'],'test.pdf',{type:'application/pdf'});
+  await assert.rejects(uploadPdf(api,file,async()=>{current=false;return {ok:true,status:204};},{isCurrent:()=>current}),
+    error=>error.status===401);
+  assert.deepEqual(calls,['/documents/upload-session']);
+});

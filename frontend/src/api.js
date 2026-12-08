@@ -1,22 +1,28 @@
 export class ApiError extends Error {
   constructor(status, message) { super(message); this.status = status; }
 }
-export function createApi(base, getToken, fetcher = fetch, sessionKey = () => null) {
+export function createApi(base, getToken, fetcher = fetch, sessionKey = () => null, onUnauthorized = () => {}) {
   const endpoint = new URL(base);
   if (endpoint.protocol !== 'https:' && !(endpoint.protocol === 'http:' && ['localhost','127.0.0.1'].includes(endpoint.hostname))) throw new Error('Cấu hình API phải dùng HTTPS.');
   const root = endpoint.href.replace(/\/$/, '');
   return async function api(path, options = {}) {
     if (!path.startsWith('/') || path.startsWith('//')) throw new Error('Đường dẫn yêu cầu không hợp lệ.');
+    const session = sessionKey();
     const token = await getToken();
     if (!token) throw new ApiError(401, 'Vui lòng đăng nhập để tiếp tục.');
-    const session = sessionKey();
+    if (sessionKey() !== session) throw new ApiError(401, 'Phiên đăng nhập đã thay đổi.');
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 45000);
     try {
       const response = await fetcher(root + path, { method: options.method || 'GET', headers: { Authorization: `Bearer ${token}`, ...(options.body !== undefined ? {'Content-Type':'application/json'} : {}) }, ...(options.body !== undefined ? {body:JSON.stringify(options.body)} : {}), signal: controller.signal, credentials:'omit', referrerPolicy:'no-referrer', redirect:'error' });
-      let payload;
-      try { payload = await response.json(); } catch { throw new ApiError(response.status || 502, 'Dịch vụ trả về dữ liệu không hợp lệ.'); }
       if (sessionKey() !== session) throw new ApiError(401, 'Phiên đăng nhập đã thay đổi.');
+      let payload;
+      try { payload = await response.json(); } catch {
+        if (response.status === 401 && sessionKey() === session) onUnauthorized(token);
+        throw new ApiError(response.status || 502, 'Dịch vụ trả về dữ liệu không hợp lệ.');
+      }
+      if (sessionKey() !== session) throw new ApiError(401, 'Phiên đăng nhập đã thay đổi.');
+      if (response.status === 401) onUnauthorized(token);
       if (!response.ok) throw new ApiError(response.status, payload.message || payload.error || 'Yêu cầu chưa thành công.');
       return payload;
     } catch (error) {
@@ -33,16 +39,18 @@ export async function submitPdf(api, docId, key) {
   if(typeof result?.doc_id!=='string'||!result.doc_id)throw new Error('Chưa xác nhận được tài liệu đã gửi.');
   return result.doc_id;
 }
-export async function uploadPdf(api, file, fetcher = fetch, {keepSeparate=false} = {}) {
+export async function uploadPdf(api, file, fetcher = fetch, {keepSeparate=false,isCurrent=()=>true} = {}) {
   validatePdf(file);
   const session = await api('/documents/upload-session', {
     method:'POST',body:{filename:file.name,...(keepSeparate?{keep_separate:true}:{})},
   });
+  if (!isCurrent()) throw new ApiError(401, 'Phiên đăng nhập đã thay đổi.');
   if (!session.doc_id || !session.s3_key || !session.upload_fields || new URL(session.upload_url).protocol !== 'https:') throw new Error('Phiên tải lên không hợp lệ.');
   const form = new FormData();
   for (const [key,value] of Object.entries(session.upload_fields)) form.append(key,value);
   form.append('file',file);
   const response = await fetcher(session.upload_url,{method:'POST',body:form,credentials:'omit',referrerPolicy:'no-referrer',redirect:'error',signal:AbortSignal.timeout(120000)});
+  if (!isCurrent()) throw new ApiError(401, 'Phiên đăng nhập đã thay đổi.');
   if (!response.ok) throw new Error(`Tải file chưa thành công (HTTP ${response.status}).`);
   try { return await submitPdf(api, session.doc_id, session.s3_key); }
   catch (error) {

@@ -192,6 +192,28 @@ def test_stream_dispatch_failure_preserves_pending_metadata(services, monkeypatc
     assert services[0].get_item(Key={"doc_id":data["doc_id"]})["Item"]["status"]=="pending"
 
 
+def test_stream_replay_enqueues_same_dispatch_and_worker_processes_pinned_version_once(services):
+    upload = session(services)
+    assert submit(upload)[0] == 200
+    doc_id = upload["doc_id"]
+    original = services[0].get_item(Key={"doc_id": doc_id})["Item"]
+    serialize = TypeSerializer().serialize
+    image = {name: serialize(value) for name, value in original.items()}
+    record = {"eventName": "MODIFY", "dynamodb": {"SequenceNumber": "7", "NewImage": image}}
+    unchanged = {**record, "dynamodb": {**record["dynamodb"], "SequenceNumber": "8", "OldImage": image}}
+    for stream_record in [record, unchanged, record]:
+        assert app.dispatch_handler({"Records": [stream_record]}, None) == {"batchItemFailures": []}
+    messages = services[2].receive_message(QueueUrl=services[3], MaxNumberOfMessages=10)["Messages"]
+    assert len(messages) == 2
+    for message in messages:
+        assert json.loads(message["Body"]) == {"doc_id": doc_id, "dispatch_id": original["dispatch_id"]}
+        event = {"Records": [{"messageId": message["MessageId"], "body": message["Body"]}]}
+        assert app.worker_handler(event, None) == {"batchItemFailures": []}
+    saved = services[0].get_item(Key={"doc_id": doc_id})["Item"]
+    assert saved["status"] == "processed" and saved["attempts"] == 1
+    assert saved["s3_version"] == original["s3_version"]
+
+
 def test_worker_reports_only_failed_records_and_never_creates_missing_document(services):
     data = session(services)
     assert submit(data)[0] == 200

@@ -150,12 +150,41 @@ def purge_files(service, doc_id):
                     raise RuntimeError("Some object versions could not be deleted")
 
 
+def owns_processing_lease(service, doc_id, job):
+    current = service.docs.get_item(Key={"doc_id": doc_id}, ConsistentRead=True).get("Item", {})
+    return (current.get("status") == "processing" and current.get("job_id") == job
+            and current.get("lease_until", 0) > int(time.time()))
+
+
+def discard_uncommitted_outputs(service, doc_id, versions):
+    current = service.docs.get_item(Key={"doc_id": doc_id}, ConsistentRead=True).get("Item", {})
+    status = current.get("status")
+    if status == "deleted":
+        # Deleted documents cannot acquire another writer or reuse their prefix.
+        purge_files(service, doc_id)
+        return status
+    committed = {(current.get(prefix + "_key"), current.get(prefix + "_version")) for prefix in ("source", "extraction")}
+    s3 = service.client("s3")
+    for key, version in versions:
+        if version and (key, version) not in committed:
+            s3.delete_object(Bucket=service.bucket, Key=key, VersionId=version)
+    return status
+
+
 def process(service, doc_id, dispatch_id=None):
     doc = service.docs.get_item(Key={"doc_id": doc_id}, ConsistentRead=True).get("Item")
     if not doc:
         raise ValueError("Document does not exist")
+    if doc.get("status") == "deleted" and doc.get("record_type") != "account_deletion":
+        # A stale work delivery can be retrying cleanup after a late or ambiguous S3 PUT.
+        if dispatch_id is None or doc.get("dispatch_id") != dispatch_id:
+            purge_files(service, doc_id)
+        return
     if dispatch_id is not None and doc.get("dispatch_id") != dispatch_id:
         return
+    if doc.get("status") == "failed" and doc.get("error_code") == "processing_retry_limit":
+        # Fail this delivery for SQS redrive without re-running the exhausted job.
+        raise RuntimeError("Document processing attempts exhausted")
     if doc.get("status") not in ("pending", "ocr_pending", "processing", "deleting"):
         return
     if doc.get("record_type") == "account_deletion":
@@ -191,6 +220,8 @@ def process(service, doc_id, dispatch_id=None):
         if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
             return
         raise
+    versions = []
+    put_pending = False
     try:
         if not doc.get("s3_version") or doc.get("s3_key") != f"quarantine/{doc_id}/document":
             raise Problem(422, "invalid_upload_session")
@@ -216,15 +247,25 @@ def process(service, doc_id, dispatch_id=None):
                     raise Problem(422, "ocr_disabled")
                 if parsed["pages"] > 10:
                     raise Problem(422, "ocr_page_limit")
+                if not owns_processing_lease(service, doc_id, job):
+                    return
                 token = hashlib.sha256((doc_id + doc["s3_version"]).encode()).hexdigest()
                 started = service.client("textract").start_document_text_detection(DocumentLocation={"S3Object": {"Bucket": service.bucket, "Name": doc["s3_key"], "Version": doc["s3_version"]}}, ClientRequestToken=token)
                 service.docs.update_item(Key={"doc_id": doc_id}, UpdateExpression="SET #s=:ocr, updated_at=:now, textract_job_id=:tid, ocr_started_at=:now, attempts=:zero REMOVE lease_until, job_id, dispatch_id", ConditionExpression="job_id=:job", ExpressionAttributeNames={"#s": "status"}, ExpressionAttributeValues={":ocr": "ocr_pending", ":now": now(), ":tid": started["JobId"], ":zero": 0, ":job": job})
                 return
-        # User presigned forms can only write uploads/. Seal the selected version.
+        if not owns_processing_lease(service, doc_id, job):
+            return
+        # Seal the selected version. The conditional commit below still fences races between services.
         source_key = f"documents/{doc_id}/source.pdf"
+        put_pending = True
         sealed = s3.put_object(Bucket=service.bucket, Key=source_key, Body=raw, ContentType="application/pdf", ServerSideEncryption="AES256")
+        put_pending = False
+        versions.append((source_key, sealed.get("VersionId")))
         extraction_key = f"documents/{doc_id}/extraction.json"
+        put_pending = True
         extracted = s3.put_object(Bucket=service.bucket, Key=extraction_key, Body=json.dumps(parsed, ensure_ascii=False).encode(), ContentType="application/json", ServerSideEncryption="AES256")
+        put_pending = False
+        versions.append((extraction_key, extracted.get("VersionId")))
         if not sealed.get("VersionId") or not extracted.get("VersionId"):
             raise RuntimeError("Bucket versioning is required")
         service.docs.update_item(Key={"doc_id": doc_id}, UpdateExpression="SET #s=:processed, updated_at=:now, source_key=:source, source_version=:sv, extraction_key=:extraction, extraction_version=:ev, page_count=:pages, chunk_count=:chunks REMOVE lease_until, job_id, error_code", ConditionExpression="#s=:processing AND job_id=:job", ExpressionAttributeNames={"#s": "status"}, ExpressionAttributeValues={":processed": "processed", ":processing": "processing", ":job": job, ":now": now(), ":source": source_key, ":sv": sealed["VersionId"], ":extraction": extraction_key, ":ev": extracted["VersionId"], ":pages": parsed["pages"], ":chunks": len(parsed["chunks"])})
@@ -235,9 +276,14 @@ def process(service, doc_id, dispatch_id=None):
             service.docs.update_item(Key={"doc_id": doc_id}, UpdateExpression="SET #s=:state, updated_at=:now, error_code=:error REMOVE lease_until, job_id", ConditionExpression="job_id=:job", ExpressionAttributeNames={"#s": "status"}, ExpressionAttributeValues={":state": "failed" if terminal else "pending", ":now": now(), ":error": code, ":job": job})
         except ClientError as update_error:
             if update_error.response["Error"]["Code"] == "ConditionalCheckFailedException":
+                if versions or put_pending:
+                    status = discard_uncommitted_outputs(service, doc_id, versions)
+                    if put_pending and status in ("deleting", "deleted"):
+                        # A PUT without a receipt can complete after the delete worker's sweep.
+                        raise exc from None
                 return
             raise
-        if not terminal:
+        if not isinstance(exc, Problem):
             raise
 
 
@@ -280,7 +326,7 @@ def delete_account(service, job):
                 continue
             if doc.get("status") == "processing" and int(doc.get("lease_until", 0)) > int(time.time()):
                 raise RuntimeError("Wait for the document worker lease to expire")
-            service.docs.update_item(Key={"doc_id": doc["doc_id"]}, UpdateExpression="SET #s=:deleting", ConditionExpression="owner_id=:owner AND (#s<>:processing OR lease_until < :clock)", ExpressionAttributeNames={"#s": "status"}, ExpressionAttributeValues={":owner": owner, ":deleting": "deleting", ":processing": "processing", ":clock": int(time.time())})
+            service.docs.update_item(Key={"doc_id": doc["doc_id"]}, UpdateExpression="SET #s=:deleting REMOVE lease_until, job_id, dispatch_id", ConditionExpression="owner_id=:owner AND (#s<>:processing OR attribute_not_exists(lease_until) OR lease_until<=:clock)", ExpressionAttributeNames={"#s": "status"}, ExpressionAttributeValues={":owner": owner, ":deleting": "deleting", ":processing": "processing", ":clock": int(time.time())})
             process(service, doc["doc_id"])
         if not result.get("LastEvaluatedKey"):
             break
