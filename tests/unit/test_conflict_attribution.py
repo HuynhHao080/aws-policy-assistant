@@ -86,6 +86,7 @@ def test_x2_claims_bind_to_distinct_page_one_sources(ai, conflict_pdfs, monkeypa
     "Policy B: Refund 50% within 7 days from purchase only if the item is unopened.",
     "Policy B: Refund 50% within 7 days from purchase. Items must be unopened.",
     "Policy B: Refund 50% within 7 days from purchase. Original receipt required.",
+    "Policy B: Refund 50% within 7 days from purchase. The original receipt is necessary.",
     "Online refund rules. In-store customers should see Policy B. Refund 50% within 7 days from purchase.",
 ])
 def test_authorized_but_unrelated_or_conditional_clause_does_not_support_claim(ai, services, monkeypatch, other):
@@ -119,6 +120,6 @@ def test_quantitative_refund_question_checks_source_links(ai, conflict_pdfs, mon
 def test_eligibility_only_comparison_keeps_existing_answer_path(ai, services, monkeypatch, subject):
     ids = [ready_pdf(services, pdf_bytes("Policy A: Refund eligibility requires the original receipt.")),
            ready_pdf(services, pdf_bytes("Policy B: Refund eligibility requires unopened items."))]
-    generate(monkeypatch, ai, ids, ("Policy A requires a receipt.", "Policy B requires unopened items."), ((0,), (1,)))
+    generate(monkeypatch, ai, ids, ("Policy A requires the original receipt.", "Policy B requires unopened items."), ((0,), (1,)))
     status, result = ask_documents(f"Compare refund {subject} under the two policies.", ids)
     assert status == 200 and result["grounded"] is True and len(result["answer_parts"]) == 2

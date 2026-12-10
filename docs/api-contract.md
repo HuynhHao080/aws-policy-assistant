@@ -173,7 +173,7 @@ Internal writes change the opaque shared revision but preserve public `updated_a
 
 ### Extracted PDF text
 
-`GET /documents/{doc_id}/text?page=1` returns `doc_id`, `title`, `page`, `page_count`, `chunks`, and `truncated` for a processed document owned by the authenticated caller. The page defaults to 1. Pages are bounded by the document's page count and the 100-page application limit. The response shows up to 20,000 characters of the selected page. Chunks retain extraction order and may overlap. An empty page returns an empty array. Responses use `Cache-Control: no-store`.
+`GET /documents/{doc_id}/text?page=1` returns `doc_id`, `title`, `page`, `page_count`, `chunks`, and `truncated` for a processed document owned by the authenticated caller. The page defaults to 1. Pages are bounded by the document's page count and the 100-page application limit. The response shows up to 20,000 characters of the selected page. Chunks retain extraction order and may overlap. The response also returns the pinned extraction_version. A client reading additional pages can supply that value as a query parameter; an unavailable version returns 404. An empty page returns an empty array. Responses use `Cache-Control: no-store`.
 
 The API reads the pinned S3 extraction version and rechecks document and account state before returning text. Unauthenticated requests return 401, other owners receive 404, invalid pages receive 400, and documents awaiting processing return 409. The endpoint uses the application request quota.
 
@@ -194,3 +194,13 @@ Structured answers may include `answer_parts` in the response and history. Each 
 Administrator-only `GET /admin/policies/{id}?review=deadlines` compares a saved draft with distinct published policies whose effective windows overlap from today onward (UTC+7). It recognizes explicitly labelled day values (e.g. `Thời hạn hoàn ứng: 14 ngày`), reports both lines and the overlap, and returns a draft revision and truncation flag. The bounded scan reviews at most four pages and returns at most 20 findings. Review does not change policy state or invoke AI.
 
 The deadline review also returns `changes` against the latest publication of the same policy. Each changed label has `before` and `after` arrays of line evidence for removed and added values. Empty sides indicate additions or removals. The response flags truncation separately with `changes_truncated`.
+
+## Document submission modes
+
+Both modes use JWT-protected `POST /documents/submit` and the existing `documents.submit_own` permission.
+
+- **Ordinary upload**. Call `POST /documents/upload-session` normally, upload to the presigned form and submit `doc_id` and `s3_key`. The API selects and pins the current S3 version, calculates SHA-256 and preserves owner-scoped deduplication.
+- **Version-bound upload**. Set `require_version: true` at session creation. Verify that the response acknowledges strict mode, upload once, retain the returned S3 VersionId and hash the exact bytes submitted to S3. Send `doc_id`, `s3_key`, `expected_version_id` and `expected_sha256` together. Only the server's stored session selects strict mode. The server reads the exact version, verifies the digest and commits the dispatch atomically. It does not deduplicate strict uploads.
+- The URL, key, owner and session remain bound. Missing fingerprint or a fingerprint with an ordinary session returns 409. An incomplete or malformed fingerprint on a strict session returns 400. A successful strict replay with the same fingerprint returns the committed version even after expiry. A new strict submit expires after 15 minutes and returns 409. Same-session version or hash changes also return 409. A missing or deleted version never falls back to the current object.
+
+The transitional release also accepts strict sessions at `POST /documents/submit-versioned`. Remove the alias only after migration evidence and approval. The final candidate exposes only the unified route. Clients using a historical release must continue to use its documented endpoint until the transitional version is deployed.

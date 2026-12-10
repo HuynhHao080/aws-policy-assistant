@@ -201,3 +201,10 @@ def test_ocr_overlap_cannot_strip_preceding_qualifier(ai, processed_scan, monkey
     generate(monkeypatch, ai, answer, [1])
     status, result = ask_documents(question, [doc])
     assert status == 200 and result["grounded"] is False and result["citations"] == []
+
+
+def test_ocr_coverage_does_not_drop_explicit_receipt_qualification(ai, processed_scan, monkeypatch):
+    doc = processed_scan([["Electronics are covered.", "An original receipt is required to claim coverage."], [OTHER]])
+    generate(monkeypatch, ai, "Yes, electronics are covered.", [1])
+    status, result = ask_documents(COVERAGE, [doc])
+    assert status == 200 and result["grounded"] is False and result["citations"] == []

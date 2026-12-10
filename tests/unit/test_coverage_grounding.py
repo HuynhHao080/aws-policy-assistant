@@ -115,3 +115,146 @@ def test_opposing_explicit_clauses_remain_available_for_conflict_answer(ai, serv
     assert status == 200 and result["grounded"] is True
     assert result["answer_parts"][0]["status"] == "conflicting"
     assert {source["doc_id"] for source in result["citations"]} == {included, excluded}
+
+
+@pytest.mark.parametrize(("claim", "supported"), [
+    ("Refunds must be requested within thirty days.", True),
+    ("Refunds must be requested within thirty business days.", False),
+    ("Refunds must be requested within 30 days.", True),
+    ("Refunds must be requested within 90 days.", False),
+    ("Refunds must be requested within 30 business days.", False),
+    ("Refunds must not be requested within 30 days.", False),
+    ("Refunds must be requested within 30 days if approved.", False),
+    ("Refunds must be requested within 30 days. Shipping is free.", False),
+])
+@pytest.mark.parametrize("scope", ["all", "documents"])
+def test_refund_claims_require_substantive_support(ai, services, claim, supported, scope):
+    doc_id = ready_pdf(services, pdf_bytes("Refund requests must be made within 30 days. Personal data must be protected."))
+    ai.answer = {"answer": claim, "sources": ["S1"]}
+    status, result = request("/ask", "POST", data={"question": "Refund deadline?", "source_scope": scope, "document_ids": [doc_id]})
+    assert status == 200 and result["grounded"] is supported
+    assert [(citation["doc_id"], citation["page"]) for citation in result["citations"]] == (
+        [(doc_id, 1)] if supported else []
+    )
+    if not supported:
+        assert claim not in result["answer"]
+
+
+@pytest.mark.parametrize("clause", [
+    "The refund deadline is described in the staff manual.",
+    "Refund within 30 days.",
+    "Refund requests must be made within 30 days. This applies only to unopened items.",
+    "Refund requests must be made within 30 days. Returns in intact packaging qualify.",
+])
+def test_unrelated_or_qualified_rules_do_not_support_an_unconditional_deadline(ai, services, clause):
+    doc_id = ready_pdf(services, pdf_bytes(clause))
+    ai.answer = {"answer": "Refunds must be requested within 30 days.", "sources": ["S1"]}
+    status, result = ask_documents("Refund deadline?", [doc_id])
+    assert status == 200 and result["grounded"] is False and result["citations"] == []
+
+
+@pytest.mark.parametrize(("question", "claim", "page"), [
+    ("Khách hàng có bao nhiêu ngày để yêu cầu hoàn tiền theo chính sách chuẩn?",
+     "Bạn cần có hóa đơn hợp lệ trong 30 ngày kể từ ngày mua.", 1),
+    ("Trích dẫn chính xác điều khoản về thời hạn xử lý hoàn tiền.",
+     "Yêu cầu hoàn tiền được giải quyết trong 7 ngày làm việc.", 2),
+])
+def test_verified_f1_and_c1_still_have_their_respective_page_evidence(ai, services, monkeypatch, question, claim, page):
+    configured = os.getenv("POLICYOS_RUNTIME_FIXTURES")
+    if not configured:
+        pytest.skip("Historical fixture directory must be provided")
+    raw = (Path(configured) / "policy-standard.pdf").read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == "8aea5fea3065c9a6bec1f5f4559e390ec72b91f201f25aeec2da4d86307ac0d7"
+    doc_id = ready_pdf(services, raw)
+
+    def answer_page(**options):
+        sources = json.loads(options["messages"][0]["content"][0]["text"])["source_data"]
+        selected = [source["source_id"] for source in sources if source["page"] == page]
+        assert selected
+        return response({"answer": claim, "sources": selected})
+
+    monkeypatch.setattr(ai, "converse", answer_page)
+    status, result = ask_documents(question, [doc_id])
+    assert status == 200 and result["grounded"] is True
+    assert result["answer"] == claim
+    assert [(citation["doc_id"], citation["page"]) for citation in result["citations"]] == [(doc_id, page)]
+
+
+def test_adjacent_numbered_section_can_qualify_the_selected_claim(ai):
+    from policy_assistant import app
+
+    app.table.put_item(Item={
+        "policy_id": "test-refund-context",
+        "title": "Refund policy",
+        "publication_state": "published",
+        "content": (
+            "1. Refund requests must be made within 30 days.\n"
+            "2. The clause is confined to purchases on this website."
+        ),
+    })
+    ai.answer = {"answer": "Refunds must be requested within 30 days.", "sources": ["S1"]}
+    status, result = request("/ask", "POST", data={
+        "question": "Refund deadline?", "source_scope": "policies", "policy_id": "test-refund-context",
+    })
+    assert status == 200 and result["grounded"] is False and result["citations"] == []
+
+
+@pytest.mark.parametrize(("content", "question", "claim"), [
+    ("Mã PIN gồm 6 chữ số.", "Xác nhận nhận hàng bằng mã PIN mấy chữ số?",
+     "Khách xác nhận khi nhận hàng bằng mã PIN 6 chữ số."),
+    ("Electronics are covered. An original receipt is required to claim coverage.",
+     "Does the policy cover electronics?", "Yes, electronics are covered."),
+    ("1. Giao hàng tiêu chuẩn mất 3 ngày làm việc kể từ khi xuất kho.\n"
+     "2. Thời hạn này chỉ áp dụng cho đơn nội thành. Đơn ngoại thành mất 7 ngày.",
+     "Đơn ngoại thành giao hàng tiêu chuẩn mất bao lâu?",
+     "Giao tiêu chuẩn mất 3 ngày làm việc từ khi xuất kho."),
+])
+def test_independent_grounding_review_reproductions_abstain(ai, content, question, claim):
+    from policy_assistant import app
+
+    app.table.put_item(Item={"policy_id": "review-grounding", "title": "Policy", "content": content,
+                             "publication_state": "published"})
+    ai.answer = {"answer": claim, "sources": ["S1"]}
+    status, result = request("/ask", "POST", data={
+        "question": question, "source_scope": "policies", "policy_id": "review-grounding",
+    })
+    assert status == 200 and result["grounded"] is False and result["citations"] == []
+
+
+def test_confirmed_pin_usage_with_matching_restatement_remains_supported(ai):
+    from policy_assistant import app
+
+    app.table.put_item(Item={"policy_id": "test-pin", "title": "Giao hàng", "publication_state": "published",
+        "content": "Mã PIN gồm 6 chữ số. Khách xác nhận khi nhận hàng bằng mã PIN 6 chữ số."})
+    claim = "Khách xác nhận khi nhận hàng bằng mã PIN 6 chữ số."
+    ai.answer = {"answer": claim, "sources": ["S1"]}
+    status, result = request("/ask", "POST", data={
+        "question": "Xác nhận nhận hàng bằng mã PIN mấy chữ số?", "source_scope": "policies", "policy_id": "test-pin",
+    })
+    assert status == 200 and result["grounded"] is True and result["answer"] == claim
+
+
+def test_conflicting_part_cannot_ignore_qualifier_in_cited_policy(ai, monkeypatch):
+    from policy_assistant import app
+
+    for key, content in (
+        ("fee-left", "1. Phí giao ưu tiên là 30.000 đồng.\n2. Điều khoản này áp dụng riêng cho đơn ngoại thành."),
+        ("fee-right", "1. Phí giao ưu tiên là 0 đồng."),
+    ):
+        app.table.put_item(Item={"policy_id": key, "title": "Phí giao ưu tiên", "publication_state": "published",
+                                 "content": content})
+
+    def conflicting(**options):
+        data = json.loads(options["messages"][0]["content"][0]["text"])["source_data"]
+        sources = [next(item["source_id"] for item in data
+                        if item["policy_id"] == policy and "Phí giao ưu tiên là" in item["excerpt"])
+                   for policy in ("fee-left", "fee-right")]
+        return response({"answer": "So sánh", "sources": sources, "parts": [{
+            "text": "Hai nguồn ghi lần lượt 30.000 đồng và 0 đồng. Cần xác minh kho áp dụng.",
+            "sources": sources, "status": "conflicting",
+        }]})
+
+    monkeypatch.setattr(ai, "converse", conflicting)
+    status, result = request("/ask", "POST", data={"question": "Phí giao ưu tiên cho đơn nội thành là bao nhiêu?",
+                                                 "source_scope": "policies"})
+    assert status == 200 and result["grounded"] is False and result["citations"] == []

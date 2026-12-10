@@ -52,3 +52,7 @@ Public demonstration can show the guest screen and replay the recorded R6 eviden
 ## Author
 
 **Huỳnh Nhựt Hào** · DNTU · AWS First Cloud Journey internship project. [GitHub profile](https://github.com/HuynhHao080)
+
+## FCAJ / DNTU submission checkpoint
+
+Production R7-RC2 retains **60/63 strict SS1 conformance** and **57 routes / 56 JWT**. This candidate implements **63/63 offline**, with the final **56 routes / 55 JWT** contract. It has not been deployed. Runtime acceptance is partial. See the [traceability matrix](docs/fcaj/final-submission/TRACEABILITY.csv), [test evidence](docs/fcaj/final-submission/TESTING.md), and [deployment status](docs/fcaj/final-submission/DEPLOYMENT.md).

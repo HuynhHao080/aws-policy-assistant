@@ -7,9 +7,10 @@ from threading import Barrier, Lock
 from unittest.mock import Mock, patch
 
 import pytest
+from boto3.dynamodb.types import TypeSerializer
 from botocore.exceptions import ClientError, EndpointConnectionError, ReadTimeoutError
 
-from policy_assistant import app, ingestion, pipeline
+from policy_assistant import app, ingestion, output_reconciliation as outputs, pipeline
 from tests.unit.pdf_fixture import pdf_bytes
 from tests.unit.test_documents import call, services, submit  # noqa: F401
 from tests.unit.test_public_app import request
@@ -26,11 +27,13 @@ def row(services, doc_id):
     return services[0].get_item(Key={"doc_id": doc_id}, ConsistentRead=True).get("Item")
 
 
-def work(doc_id, generation=None):
+def work(doc_id, generation=None, message_id="synthetic-message", *, cleanup=False):
     body = {"doc_id": doc_id}
+    if cleanup:
+        body["cleanup"] = True
     if generation is not None:
         body["dispatch_id"] = generation
-    return app.worker_handler({"Records": [{"messageId": "synthetic-message", "body": json.dumps(body)}]}, None)
+    return app.worker_handler({"Records": [{"messageId": message_id, "body": json.dumps(body)}]}, None)
 
 
 @pytest.mark.parametrize("second_name", ["same.pdf", "renamed.pdf"])
@@ -184,6 +187,94 @@ def test_live_lease_stale_message_and_bounded_retry(services, caplog):
     assert work(retry["doc_id"]) == {"batchItemFailures": []}
 
 
+@pytest.mark.parametrize("recover_before_last_receive", [True, False])
+def test_hard_timeout_preserves_native_redrive_generation(services, recover_before_last_receive):
+    class HardTimeout(BaseException):
+        pass
+
+    session = upload(services, pdf_bytes())
+    assert submit(session)[0] == 200
+    doc_id = session["doc_id"]
+    generation = row(services, doc_id)["dispatch_id"]
+    failed = {"batchItemFailures": [{"itemIdentifier": "synthetic-message"}]}
+    for attempt in range(1, 4):
+        with patch.object(pipeline, "parse_document", side_effect=HardTimeout), pytest.raises(HardTimeout):
+            work(doc_id, generation)
+        assert row(services, doc_id)["attempts"] == attempt
+        assert work(doc_id, generation, "duplicate-message") == {"batchItemFailures": []}
+        assert work(doc_id, generation) == failed
+        services[0].update_item(
+            Key={"doc_id": doc_id}, UpdateExpression="SET lease_until=:lease, updated_at=:stamp",
+            ExpressionAttributeValues={":lease": int(time.time()) - 1,
+                                       ":stamp": (datetime.now(timezone.utc) - timedelta(minutes=20)).isoformat()},
+        )
+        if attempt != 3 or recover_before_last_receive:
+            assert app.maintenance_handler({}, None) == {"recovered": 1}
+            assert row(services, doc_id)["dispatch_id"] == generation
+        if attempt != 3:
+            assert row(services, doc_id)["status"] == "pending"
+    # This checks Lambda's failure response for a delivery, not broker delivery counts.
+    assert work(doc_id, generation) == failed
+    assert work(doc_id, generation, "duplicate-message") == {"batchItemFailures": []}
+    assert work(doc_id, "different-generation") == {"batchItemFailures": []}
+    assert row(services, doc_id)["status"] == "failed"
+    assert row(services, doc_id)["error_code"] == "processing_retry_limit"
+
+
+def test_recovery_stops_waiting_for_a_delivery_that_never_returns(services):
+    session = upload(services, pdf_bytes())
+    assert submit(session)[0] == 200
+    doc_id = session["doc_id"]
+    generation = row(services, doc_id)["dispatch_id"]
+    with patch.object(pipeline, "parse_document", side_effect=RuntimeError("mock transient error")):
+        assert work(doc_id, generation)["batchItemFailures"]
+    services[0].update_item(
+        Key={"doc_id": doc_id},
+        UpdateExpression="SET updated_at=:stamp",
+        ExpressionAttributeValues={":stamp": (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()},
+    )
+    assert app.maintenance_handler({}, None) == {"recovered": 1}
+    current = row(services, doc_id)
+    assert current["status"] == "failed" and current["dispatch_id"] == generation and current["attempts"] == 1
+    assert work(doc_id, generation)["batchItemFailures"]
+    assert work(doc_id, generation, "duplicate-message") == {"batchItemFailures": []}
+    assert app.maintenance_handler({}, None) == {"recovered": 0}
+
+
+
+def test_legacy_delivery_is_reissued_once_without_rotating_the_dispatch(services):
+    session = upload(services, pdf_bytes())
+    assert submit(session)[0] == 200
+    doc_id = session["doc_id"]
+    services[0].update_item(
+        Key={"doc_id": doc_id}, UpdateExpression="SET attempts=:one, updated_at=:old",
+        ExpressionAttributeValues={":one": 1, ":old": (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()},
+    )
+    old = row(services, doc_id)
+    assert app.maintenance_handler({}, None) == {"recovered": 1}
+    new = row(services, doc_id)
+    assert new["dispatch_id"] == old["dispatch_id"]
+    assert new["legacy_retry_reissued"] is True
+    assert new["status"] == "pending" and new["attempts"] == 1
+
+    serialize = TypeSerializer().serialize
+    image = lambda item: {key: serialize(value) for key, value in item.items()}
+    def dispatch(before, after):
+        record = {"eventName": "MODIFY", "dynamodb": {
+            "SequenceNumber": "legacy-recovery", "OldImage": image(before), "NewImage": image(after),
+        }}
+        assert app.dispatch_handler({"Records": [record]}, None) == {"batchItemFailures": []}
+
+    dispatch(old, new)
+    dispatch(new, new)
+    messages = services[2].receive_message(QueueUrl=services[3], MaxNumberOfMessages=10)["Messages"]
+    assert len(messages) == 1
+    generation = new["dispatch_id"]
+    assert json.loads(messages[0]["Body"]) == {"doc_id": doc_id, "dispatch_id": generation}
+    assert work(doc_id, generation, messages[0]["MessageId"]) == {"batchItemFailures": []}
+    assert row(services, doc_id)["status"] == "processed"
+
+
 def test_worker_reclaims_processing_document_without_lease(services):
     session = upload(services, pdf_bytes())
     doc_id = session["doc_id"]
@@ -255,6 +346,26 @@ def test_expired_worker_cannot_restore_pending_after_deletion_takes_ownership(se
     assert row(services, doc_id)["dispatch_id"] != generation
 
 
+def deliver_reconciliation(services, doc_id, *, expire_lease=False):
+    assert row(services, doc_id)["status"] == outputs.STATE
+    update = "SET updated_at=:at"
+    values = {":at": (datetime.now(timezone.utc) - timedelta(days=3)).isoformat()}
+    if expire_lease:
+        update += ", cleanup_lease_until=:lease"
+        values[":lease"] = int(time.time()) - 1
+    services[0].update_item(Key={"doc_id": doc_id}, UpdateExpression=update, ExpressionAttributeValues=values)
+    assert app.maintenance_handler({}, None) == {"recovered": 1}
+    return work(doc_id, row(services, doc_id)["dispatch_id"], "reconciliation-message", cleanup=True)
+
+
+def finish_reconciliation(services, doc_id, *, max_calls=5):
+    for _ in range(max_calls):
+        if row(services, doc_id)["status"] == "deleted":
+            return
+        assert deliver_reconciliation(services, doc_id) == {"batchItemFailures": []}
+    pytest.fail("Reconciliation did not close after a proven terminal PUT result")
+
+
 @pytest.mark.parametrize("delete_during", ["parsing", "output_writes", "cleanup_error", "ambiguous_put",
                                            "pending_delete", "account_delete"])
 def test_worker_does_not_leave_output_versions_after_deletion(services, monkeypatch, delete_during):
@@ -265,6 +376,8 @@ def test_worker_does_not_leave_output_versions_after_deletion(services, monkeypa
     service = app._service()
     s3 = services[1]
     service._clients["s3"] = s3
+    service._clients["s3-output"] = s3
+    service._clients["s3-reconcile"] = s3
     monkeypatch.setattr(app, "_service", lambda: service)
     if delete_during == "account_delete":
         service._clients["cognito-idp"] = Mock()
@@ -273,6 +386,7 @@ def test_worker_does_not_leave_output_versions_after_deletion(services, monkeypa
     put = s3.put_object
     delete = s3.delete_objects
     fail_cleanup = False
+    delayed_puts = []
 
     def complete_deletion():
         services[0].update_item(Key={"doc_id": doc_id}, UpdateExpression="REMOVE lease_until")
@@ -285,7 +399,9 @@ def test_worker_does_not_leave_output_versions_after_deletion(services, monkeypa
                 pipeline.purge_files(service, doc_id)
                 return
             assert work(doc_id, row(services, doc_id)["dispatch_id"]) == {"batchItemFailures": []}
-        assert row(services, doc_id)["status"] == "deleted"
+        expected = "deleted" if delete_during == "parsing" else outputs.STATE
+        assert row(services, doc_id)["status"] == expected
+        assert request(f"/documents/{doc_id}/status")[0] in (404, 410)
 
     def delete_then_return(*args):
         result = parse(*args)
@@ -298,7 +414,8 @@ def test_worker_does_not_leave_output_versions_after_deletion(services, monkeypa
             complete_deletion()
             if delete_during == "cleanup_error":
                 fail_cleanup = True
-            if delete_during in {"ambiguous_put", "pending_delete", "account_delete"}:
+            if delete_during in {"cleanup_error", "ambiguous_put", "pending_delete", "account_delete"}:
+                delayed_puts.append(kwargs.copy())
                 raise ReadTimeoutError(endpoint_url="https://storage.fixture.invalid")
         return put(**kwargs)
 
@@ -316,13 +433,22 @@ def test_worker_does_not_leave_output_versions_after_deletion(services, monkeypa
         monkeypatch.setattr(s3, "delete_objects", fail_cleanup_once)
     if delete_during in {"cleanup_error", "ambiguous_put", "pending_delete", "account_delete"}:
         assert work(doc_id, generation)["batchItemFailures"]
+        # Replay the exact request once. The original client timed out before S3 answered.
+        payload, = delayed_puts
         if delete_during == "pending_delete":
             assert row(services, doc_id)["status"] == "deleting"
+            assert work(doc_id, generation)["batchItemFailures"]
             assert work(doc_id, row(services, doc_id)["dispatch_id"]) == {"batchItemFailures": []}
-        if delete_during != "cleanup_error":
-            # An S3 PUT may appear after the first sweep, even though its client timed out.
-            put(Bucket="test-policy-documents", Key=f"documents/{doc_id}/extraction.json", Body=b"late synthetic output")
+        put(**payload)
+        if delete_during == "cleanup_error":
+            assert deliver_reconciliation(services, doc_id)["batchItemFailures"]
+            tombstone = row(services, doc_id)
+            assert any(intent.get("page") for intent in tombstone["output_intents"].values())
+            assert deliver_reconciliation(services, doc_id, expire_lease=True) == {"batchItemFailures": []}
+    else:
+        assert work(doc_id, generation) == {"batchItemFailures": []}
     assert work(doc_id, generation) == {"batchItemFailures": []}
+    finish_reconciliation(services, doc_id)
     assert row(services, doc_id)["status"] == "deleted"
     versions = s3.list_object_versions(Bucket="test-policy-documents", Prefix=f"documents/{doc_id}/")
     assert not versions.get("Versions") and not versions.get("DeleteMarkers")
@@ -437,7 +563,7 @@ def version_payload(session, version, raw):
 
 
 def submit_versioned(payload, owner="alice"):
-    return call("/documents/submit-versioned", "POST", owner, json.dumps(payload))
+    return call("/documents/submit", "POST", owner, json.dumps(payload))
 
 
 def test_strict_session_pins_exact_bytes_and_does_not_deduplicate(services):
@@ -454,6 +580,7 @@ def test_strict_session_pins_exact_bytes_and_does_not_deduplicate(services):
     later_bytes = pdf_bytes("unapproved latest")
     latest = put_pdf(services, strict, later_bytes)
     assert submit(strict)[0] == 409
+    assert submit_versioned({"doc_id": doc_id, "s3_key": strict["s3_key"], "require_version": False})[0] == 409
     assert submit_versioned(version_payload(legacy, approved, raw))[0] == 409
 
     payload = version_payload(strict, approved, raw)
@@ -576,7 +703,7 @@ def test_versioned_concurrent_submits_commit_only_one_dispatch(services, same_ve
 
     def send(payload):
         try:
-            return 200, ingestion.submit(service, "alice", payload, versioned=True)
+            return 200, ingestion.submit(service, "alice", payload)
         except ingestion.Problem as exc:
             return exc.status, {}
 
@@ -635,7 +762,7 @@ def test_versioned_lost_commit_response_returns_same_version_after_expiry(servic
 
     with patch.object(db, "transact_write_items", side_effect=commit_then_lose_response):
         with pytest.raises(EndpointConnectionError):
-            ingestion.submit(service, "alice", payload, versioned=True)
+            ingestion.submit(service, "alice", payload)
     services[0].update_item(Key={"doc_id": doc_id}, UpdateExpression="SET submit_expires_at=:past",
                             ExpressionAttributeValues={":past": int(time.time()) - 1})
     before = row(services, doc_id)
@@ -662,3 +789,156 @@ def test_strict_account_deletion_race_blocks_commit_after_hashing(services, monk
     assert submit_versioned(version_payload(session, version, raw))[0] == 410
     stored = row(services, doc_id)
     assert stored["status"] == "awaiting_upload" and "dispatch_id" not in stored
+
+
+def test_delete_cannot_invalidate_a_concurrently_committed_duplicate_receipt(services, monkeypatch):
+    raw = pdf_bytes()
+    first = upload(services, raw)
+    second = upload(services, raw)
+    assert submit(first)[0] == 200
+    replay = (200, {"doc_id": first["doc_id"], "status": "pending", "deduplicated": True})
+    service = app._service()
+    monkeypatch.setattr(app, "_service", lambda: service)
+    owned = service.owned
+
+    def submit_after_lookup(doc_id, owner):
+        found = owned(doc_id, owner)
+        assert found["status"] == "awaiting_upload"
+        assert submit(second) == replay
+        return found
+
+    with patch.object(service, "owned", side_effect=submit_after_lookup):
+        assert request("/documents/" + second["doc_id"], "DELETE")[0] == 409
+    receipt = row(services, second["doc_id"])
+    assert receipt["record_type"] == ingestion.RECEIPT and "dispatch_id" not in receipt
+    assert receipt["duplicate_of"] == first["doc_id"]
+    assert submit(second) == replay
+
+
+def test_lease_loser_preserves_owner_failure_after_holder_sets_pending(services, monkeypatch):
+    session = upload(services, pdf_bytes())
+    assert submit(session)[0] == 200
+    doc_id = session["doc_id"]
+    generation = row(services, doc_id)["dispatch_id"]
+    service = app._service()
+    monkeypatch.setattr(app, "_service", lambda: service)
+    update = service.docs.update_item
+    update(
+        Key={"doc_id": doc_id}, UpdateExpression="SET #s=:processing, delivery_message_id=:id, lease_until=:lease",
+        ExpressionAttributeNames={"#s": "status"},
+        ExpressionAttributeValues={":processing": "processing", ":id": "synthetic-message", ":lease": int(time.time()) + 90},
+    )
+
+    def fail_claim_after_worker_records_pending(**kwargs):
+        try:
+            return update(**kwargs)
+        except ClientError:
+            update(Key={"doc_id": doc_id}, UpdateExpression="SET #s=:pending REMOVE lease_until, job_id",
+                   ExpressionAttributeNames={"#s": "status"}, ExpressionAttributeValues={":pending": "pending"})
+            raise
+
+    with patch.object(service.docs, "update_item", side_effect=fail_claim_after_worker_records_pending):
+        assert work(doc_id, generation) == {"batchItemFailures": [{"itemIdentifier": "synthetic-message"}]}
+    assert row(services, doc_id)["status"] == "pending"
+
+
+def test_concurrent_delete_returns_existing_dispatch(services, monkeypatch):
+    session = upload(services, pdf_bytes())
+    assert submit(session)[0] == 200
+    doc_id = session["doc_id"]
+    path = "/documents/" + doc_id
+    service = app._service()
+    owned = service.owned
+    monkeypatch.setattr(app, "_service", lambda: service)
+    intermediate = []
+
+    def delete_after_lookup(_doc_id, owner):
+        snapshot = owned(_doc_id, owner)
+        if not intermediate:
+            intermediate.append(None)
+            assert request(path, "DELETE") == (200, {"doc_id": doc_id, "status": "deleting"})
+            intermediate[0] = row(services, doc_id)["dispatch_id"]
+        return snapshot
+
+    with patch.object(service, "owned", side_effect=delete_after_lookup):
+        assert request(path, "DELETE") == (200, {"doc_id": doc_id, "status": "deleting"})
+    assert row(services, doc_id)["dispatch_id"] == intermediate[0]
+
+
+def test_ambiguous_put_recorded_before_deletion_retries_cleanup_after_tombstone(services, monkeypatch):
+    session = upload(services, pdf_bytes())
+    assert submit(session)[0] == 200
+    doc_id = session["doc_id"]
+    generation = row(services, doc_id)["dispatch_id"]
+    service = app._service()
+    s3 = services[1]
+    original_put = s3.put_object
+    service._clients["s3"] = s3
+    service._clients["s3-output"] = s3
+    service._clients["s3-reconcile"] = s3
+    monkeypatch.setattr(app, "_service", lambda: service)
+
+    delayed = []
+
+    def timeout_second_put(**kwargs):
+        if kwargs["Key"].endswith("/extraction.json"):
+            delayed.append(kwargs.copy())
+            raise ReadTimeoutError(endpoint_url="https://storage.fixture.invalid")
+        return original_put(**kwargs)
+
+    with patch.object(s3, "put_object", side_effect=timeout_second_put):
+        assert work(doc_id, generation)["batchItemFailures"]
+    pending = row(services, doc_id)
+    assert pending["status"] == "pending" and pending["ambiguous_cleanup_message_id"] == "synthetic-message"
+
+    assert request("/documents/" + doc_id, "DELETE")[0] == 200
+    assert work(doc_id, generation)["batchItemFailures"]
+    assert work(doc_id, row(services, doc_id)["dispatch_id"]) == {"batchItemFailures": []}
+    assert row(services, doc_id)["status"] == outputs.STATE
+    original_put(**delayed[0])
+    assert work(doc_id, generation) == {"batchItemFailures": []}
+    finish_reconciliation(services, doc_id)
+    listing = s3.list_object_versions(Bucket="test-policy-documents", Prefix=f"documents/{doc_id}/")
+    assert not listing.get("Versions") and not listing.get("DeleteMarkers")
+
+
+
+def test_recovery_sweeps_put_that_completes_after_last_delivery(services, monkeypatch):
+    session = upload(services, pdf_bytes())
+    assert submit(session)[0] == 200
+    doc_id = session["doc_id"]
+    generation = row(services, doc_id)["dispatch_id"]
+    service = app._service()
+    s3 = services[1]
+    original_put = s3.put_object
+    service._clients["s3"] = s3
+    service._clients["s3-output"] = s3
+    service._clients["s3-reconcile"] = s3
+    monkeypatch.setattr(app, "_service", lambda: service)
+    delayed = []
+
+    def timeout_output(**kwargs):
+        if kwargs["Key"].endswith("/extraction.json"):
+            delayed.append(kwargs)
+            raise ReadTimeoutError(endpoint_url="https://storage.fixture.invalid")
+        return original_put(**kwargs)
+
+    with patch.object(s3, "put_object", side_effect=timeout_output):
+        assert work(doc_id, generation)["batchItemFailures"]
+    assert len(delayed) == 1
+    assert request(f"/documents/{doc_id}", "DELETE")[0] == 200
+    delete_generation = row(services, doc_id)["dispatch_id"]
+    assert work(doc_id, delete_generation) == {"batchItemFailures": []}
+    # The final old delivery has already reached its sweep. The remote write is still pending.
+    work(doc_id, generation)
+    assert not s3.list_object_versions(Bucket=service.bucket, Prefix=f"documents/{doc_id}/").get("Versions")
+
+    assert deliver_reconciliation(services, doc_id) == {"batchItemFailures": []}
+    unresolved = row(services, doc_id)
+    assert unresolved["status"] == outputs.STATE and "expires_at" not in unresolved
+    assert "owner_id" not in unresolved and "s3_key" not in unresolved and "size_bytes" not in unresolved
+    assert any(not state["seen"] for state in unresolved["output_intents"].values())
+
+    original_put(**delayed[0])
+    finish_reconciliation(services, doc_id)
+    assert not s3.list_object_versions(Bucket=service.bucket, Prefix=f"documents/{doc_id}/").get("Versions")

@@ -206,6 +206,7 @@ def retrieve(service, owner, question, doc_ids, source_scope="all", previous_que
         if source_scope == "documents" and len(docs) == 1 and doc_ids and parsed.get("extraction_method") == "textract":
             ocr_fact_query = ocr_fact_parsers(question)
         previous_page, previous_excerpt = None, ""
+        page_chunks = Counter(page for page, _ in {(chunk["page"], chunk["text"]) for chunk in parsed["chunks"]})
         for chunk in parsed["chunks"]:
             excerpt = chunk["text"][:1400]
             if ocr_fact_query:
@@ -217,7 +218,8 @@ def retrieve(service, owner, question, doc_ids, source_scope="all", previous_que
             ocr_document_facts.update(facts)
             candidates.append({"doc_id": doc["doc_id"], "title": doc.get("title", doc.get("filename", "Document")),
                                "page": chunk["page"], "excerpt": excerpt, "source_location": f"page:{chunk['page']}",
-                               "retrieved_at": retrieved_at, "document_extraction_version": doc.get("extraction_version"),
+                               "retrieved_at": retrieved_at, "_complete_section": page_chunks[chunk["page"]] == 1 and len(excerpt) < 1200,
+                               "document_extraction_version": doc.get("extraction_version"),
                                "document_source_version": doc.get("source_version"),
                                **({"_ocr_facts": facts, "_ocr_document_facts": ocr_document_facts} if ocr_fact_query else {}),
                                "source_checksum": doc.get("content_sha256") or hashlib.sha256(excerpt.encode()).hexdigest(),
@@ -239,12 +241,13 @@ def retrieve(service, owner, question, doc_ids, source_scope="all", previous_que
                                "policy_version_id": version, "source_location": f"chunk:{number}", "retrieved_at": retrieved_at,
                                "source_checksum": digest, "checksum_scope": "policy_snapshot",
                                **({"section_id": clause[1]} if clause else {}),
-                               "_section_text": chunk["section_text"], **{k: policy[k] for k in DATE_FIELDS if k in policy}})
+                               "_section_text": chunk["section_text"], "_complete_section": chunk["section_complete"],
+                               **{k: policy[k] for k in DATE_FIELDS if k in policy}})
     if ocr_fact_query and ocr_fact_query[2]:
         # Recognized aliases must reach the same lexical ranker and conflict check.
         candidates = [source for source in candidates if source["_ocr_facts"]]
         question += " " + " ".join(sorted(ocr_fact_query[2]))
-    elif source_scope == "documents" and (coverage := coverage_clause_pattern(question)):
+    elif coverage := coverage_clause_pattern(question):
         candidates = [
             source for source in candidates
             if coverage.search(" ".join(fold_accents(source.get("_section_text", source["excerpt"])).split()))
@@ -385,9 +388,16 @@ def supports_refund_claim(source, label, terms):
     candidates = set()
     for clause in clauses:
         clause = re.sub(rf"^{REFUND_POLICY}\s*:\s*", "", clause.strip().rstrip(".!?;"))
-        if not re.match(r"^(?:refund|hoan tien|hoan lai)\b", clause):
+        if not clause:
             continue
-        candidates.add(refund_terms(clause))
+        if re.fullmatch(rf"(?:trang|page) \d+: quy tac hoan tien {re.escape(label)}", clause):
+            continue
+        if re.fullmatch(r"toan bo du lieu la gia dinh(?: cua [\w ]+)?", clause):
+            continue
+        term = refund_terms(clause) if re.match(r"^(?:refund|hoan tien|hoan lai)\b", clause) else None
+        if term is None:
+            return False
+        candidates.add(term)
     return candidates == {terms}
 
 
@@ -424,10 +434,15 @@ MAX_PROCESSING = (r"(?:(?:the )?(?:maximum processing time|processing time limit
 DAY_NUMBERS = {word: value for names in ("zero one two three four five six seven eight nine ten",
                                         "khong mot hai ba bon nam sau bay tam chin muoi")
                for value, word in enumerate(names.split())}
+DAY_NUMBERS.update({"twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60, "ninety": 90})
 DAY_DURATION = re.compile(r"(\d{1,3}|[a-z]+) (business days?|working days?|calendar days?|days?|ngay(?: lam viec| lich)?)")
 OCR_PAGE_HEADING = re.compile(r"(?:[\w -]+[-:]\s*)?(?:page|trang) \d{1,3}")
 # Equivalent product terms for explicit coverage questions. Never infer a coverage verdict from the subject.
-COVERAGE_TERMS = (frozenset({"electronics", "electronic items", "electronic products", "hang dien tu", "thiet bi dien tu"}),)
+COVERAGE_TERMS = (
+    frozenset({"electronics", "electronic items", "electronic products", "hang dien tu", "thiet bi dien tu"}),
+    frozenset({"thiet bi ghi am", "may thu am", "audio recorder", "audio recorders"}),
+    frozenset({"camera", "cameras", "may anh"}),
+)
 
 
 def maximum_processing_duration(clause, *, short_answer=False):
@@ -493,7 +508,8 @@ def ocr_facts(excerpt, parse, *, starts_sentence):
     facts = set()
     # Preserve wrapped clauses and only discard a recognized page heading.
     sentences = re.split(r"(?<=[.!?])(?=\s|$)", fold_accents(excerpt))
-    for sentence in sentences if starts_sentence else sentences[1:]:
+    clauses = sentences if starts_sentence else sentences[1:]
+    for index, sentence in enumerate(clauses):
         sentence = sentence.strip()
         if sentence.endswith("?") or (len(excerpt) >= 1400 and not sentence.endswith((".", "!"))):
             continue
@@ -501,7 +517,17 @@ def ocr_facts(excerpt, parse, *, starts_sentence):
         if lines and OCR_PAGE_HEADING.fullmatch(lines[0].strip()):
             lines = lines[1:]
         if (fact := parse(" ".join(" ".join(lines).split()))) is not None:
-            facts.add(fact)
+            following = " ".join(clauses[index + 1:index + 2]).strip()
+            scope_marker = re.search(
+                r"(?:^(?:this (?:limit|rule|time frame|exclusion) |(?:ap dung|gioi han) nay )|"
+                r"\b(?:to claim coverage|for coverage|to qualify|chi ap dung cho)\b)", following
+            )
+            if scope_marker and RULE_QUALIFIER.search(following):
+                # Keep an explicit ambiguous rule in the document fact set so that a
+                # clean duplicate elsewhere cannot turn a conditional limit absolute.
+                facts.add(None)
+            else:
+                facts.add(fact)
     return facts
 
 
@@ -512,6 +538,272 @@ def ocr_claim_support(question, answer_text, document_facts, citations):
     if expected is None or document_facts != {expected}:
         return set()
     return {source["source_id"] for source in citations if source["_ocr_facts"] == {expected}}
+
+
+INSUFFICIENT_EVIDENCE = "Tôi không có đủ bằng chứng trong tài liệu để trả lời câu hỏi này."
+REFUND_REQUEST_DEADLINE = re.compile(
+    r"(?:refund requests? (?:must be made|must be submitted|are accepted|must be filed|must be requested)|"
+    r"refunds? must be requested) within "
+    r"(?P<deadline>.+)"
+)
+INVOICE_WINDOW = re.compile(
+    r"(?:(?:khach hang|ban) )?(?:phai|can) co hoa don hop le trong (?:vong )?"
+    r"(?P<days>\d{1,3}) ngay ke tu ngay mua(?: hang)?"
+)
+VI_REFUND_DEADLINE = re.compile(
+    r"(?:(?:yeu cau hoan tien trong|(?:o ngay duoc chon, )?thoi han la|co) )?"
+    r"(?P<days>\d{1,3}) (?P<unit>ngay(?: lam viec| lich)?) "
+    r"(?:ke )?tu (?:khi |ngay )?(?P<trigger>nhan hang|mua hang|mua)(?: de yeu cau hoan tien)?"
+)
+REFUND_PROCESSING = re.compile(
+    r"(?:yeu cau hoan tien duoc (?:giai quyet|xu ly) trong|"
+    r"refund requests? (?:are|is) processed within) (?P<deadline>.+)"
+)
+RULE_QUALIFIER = re.compile(
+    r"\b(?:however|unless|except(?:ion)?|only if|provided that|subject to|conditional|"
+    r"otherwise|additional conditions|if|only|ngoai le|chi khi|tru khi|voi dieu kien|tuy nhien|"
+    r"applies to|qualif(?:y|ies)|eligib(?:le|ility)|(?:restricted|confined|limited) to|for approved|"
+    r"requir(?:es?|ed|ing|ements?)|must (?:have|provide|be (?:unopened|unused|eligible|returned))|"
+    r"truong hop|ap dung rieng|chi ap dung cho|yeu cau co|du dieu kien)\b"
+)
+
+
+def normalized_clause(value):
+    return " ".join(unicodedata.normalize("NFC", value).casefold().split())
+
+
+def question_rule(question, previous_question):
+    query = " ".join(fold_accents(question).split())
+    if re.search(r"\b(?:and how long|con bao lau)\??$", query) and previous_question:
+        query = " ".join(fold_accents(previous_question).split())
+    if not re.search(r"\b(?:refunds?|hoan tien)\b", query):
+        return None
+    if re.search(r"\b(?:xu ly|processing|giai quyet)\b", query):
+        return "refund_processing"
+    if re.search(r"\b(?:deadline|within|bao nhieu ngay|bao lau|thoi han)\b", query):
+        return "refund_request"
+    return None
+
+
+def refund_fact(clause, rule):
+    if rule == "refund_request":
+        if match := INVOICE_WINDOW.fullmatch(clause):
+            return ("valid_invoice", int(match["days"]), "from_purchase")
+        if match := VI_REFUND_DEADLINE.fullmatch(clause):
+            trigger = "received" if match["trigger"] == "nhan hang" else "from_purchase"
+            return (int(match["days"]), match["unit"], trigger)
+    pattern = REFUND_PROCESSING if rule == "refund_processing" else REFUND_REQUEST_DEADLINE
+    if match := pattern.fullmatch(clause):
+        duration = maximum_processing_duration(match["deadline"], short_answer=True)
+        if duration is not None:
+            return rule, *duration
+    if rule == "refund_request" and (bare := re.fullmatch(r"refunds? within (.+)", clause)):
+        duration = maximum_processing_duration(bare[1], short_answer=True)
+        if duration is not None:
+            return "refund_unspecified", *duration
+    return None
+
+
+def source_clauses(source):
+    if not source["_complete_section"]:
+        return ()
+    passage = source.get("_section_text", source["excerpt"])
+    # Section numbering and standalone page headings are metadata, not terms of the rule.
+    passage = re.sub(r"(?im)^[^\S\n]*(?:[^\n]+ - )?(?:page|trang) \d{1,3}[^\S\n]*\n", "", passage)
+    passage = re.sub(r"^\s*\d{1,6}[.)]\s+", "", passage)
+    return tuple(part.strip() for part in re.split(r"(?<=\.)\s+", passage.strip()) if part.strip())
+
+
+
+def topic_clause(clause, question):
+    """Normalize complete known rule forms, independent of amounts or document names."""
+    query = " ".join(fold_accents(question).split())
+    if re.search(r"\b(?:giao hang|giao tieu chuan)\b", query):
+        ship = re.fullmatch(
+            r"giao (?:hang )?tieu chuan mat (\d{1,3}) ngay lam viec (?:ke )?tu khi xuat kho", clause
+        )
+        if ship:
+            return "standard_delivery_business_days_after_dispatch", int(ship[1])
+    if re.search(r"\b(?:ma pin|pin code)\b", query):
+        pin = re.fullmatch(
+            r"(?:(?P<procedure>(?:khach )?xac nhan (?:khi )?(?:nhan hang|nhan) bang ma pin) "
+            r"|ma pin gom )(?P<number>\d{1,2}) chu so", clause,
+        )
+        if pin:
+            kind = "delivery_pin_confirmation" if pin["procedure"] else "pin_digits"
+            return kind, int(pin["number"])
+    if re.search(r"\b(?:giao sai mau|nhan sai mau|wrong colo[u]?r)\b", query):
+        if re.fullmatch(r"(?:(?:khi giao sai mau, khach )?can (?:gui )?)anh san pham va tem kien hang", clause):
+            return "wrong_color_photo_and_parcel_label",
+    if "phi gui hang di bao hanh" in query and clause == "chinh sach chua quy dinh phi gui hang di bao hanh":
+        return "warranty_shipping_fee_unspecified",
+    if re.search(r"\bniem phong\b", query) and re.search(r"\bdai bang\b", query):
+        seal = re.fullmatch(
+            r"(?:(?:dong goi va )?niem phong bang |huong dan yeu cau )(\d{1,2}|[a-z]+) dai bang(?: de niem phong)?",
+            clause,
+        )
+        if seal:
+            count = int(seal[1]) if seal[1].isdigit() else DAY_NUMBERS.get(seal[1])
+            if count:
+                return "sealing_tape_bands", count
+    if re.search(r"\b(?:eligibility|requirements?)\b", query) and "refund" in query:
+        required = re.fullmatch(r"policy ([a-z0-9])(?:: refund eligibility)? requires (.+)", clause)
+        if required:
+            # Keep direct qualifiers such as "original"; this is an exact requirement, not a keyword match.
+            return "refund_eligibility", required[1], required[2]
+    return None
+
+
+def qualified_surrounding_text(source):
+    section = source.get("_section_text")
+    if not section:
+        return False
+    surrounding = source["excerpt"].replace(section, "", 1)
+    return bool(RULE_QUALIFIER.search(" ".join(fold_accents(surrounding).split())))
+
+
+def ordered_conflict(question, part, sources):
+    if len(sources) != 2 or any(qualified_surrounding_text(source) for source in sources):
+        return False
+    identity = lambda source: (source.get("doc_id"), source.get("policy_id"))
+    if identity(sources[0]) == identity(sources[1]):
+        return False
+    query = " ".join(fold_accents(question).strip().split())
+    claim = " ".join(fold_accents(part).rstrip(".").split())
+    if "phi giao uu tien" in query:
+        stated = re.fullmatch(r"hai nguon ghi lan luot ([\d.]+) dong va ([\d.]+) dong\. can xac minh kho ap dung", claim)
+        if not stated or stated[1] == stated[2]:
+            return False
+        for source, amount in zip(sources, stated.groups(), strict=True):
+            expected = f"phi giao uu tien la {amount} dong"
+            clauses = [fold_accents(clause).rstrip(".") for clause in source_clauses(source)]
+            if clauses != [expected]:
+                return False
+        return True
+    if subject := coverage_subject(question):
+        aliases = next((terms for terms in COVERAGE_TERMS if subject in terms), {subject})
+        stated = re.fullmatch(
+            r"mot chinh sach bao hanh (.+) (\d{1,3}) ngay, chinh sach kia loai tru", claim
+        )
+        if not stated or stated[1] not in aliases:
+            return False
+        left, right = (tuple(fold_accents(clause).rstrip(".") for clause in source_clauses(source)) for source in sources)
+        if len(left) != 1 or len(right) != 1:
+            return False
+        cover = re.fullmatch(r"(?:the policy covers|chinh sach bao hanh) (.+?) (?:for )?(\d{1,3}) (days|ngay)", left[0])
+        return bool(cover and cover[1] in aliases and cover[2] == stated[2]
+                    and coverage_position(right[0], aliases) == "excluded")
+    return False
+
+
+def source_supports_claim(claim, source, question, previous_question):
+    clauses = source_clauses(source)
+    if not clauses:
+        return False
+    requested_page = re.search(r"\b(?:page|trang)\s+(\d+)\b", fold_accents(question))
+    if requested_page and source.get("page") != int(requested_page[1]):
+        return False
+    folded_claim = " ".join(fold_accents(claim).rstrip(".").split())
+    folded = [" ".join(fold_accents(clause).rstrip(".").split()) for clause in clauses]
+    if qualified_surrounding_text(source):
+        # A numbered section can be qualified by a neighbor included in the citation.
+        return False
+    if (formatted := REFUND_CLAIM.fullmatch(folded_claim)) and re.search(r"\b(?:refunds?|hoan tien)\b", fold_accents(question)):
+        label, rule = formatted.groups()
+        if terms := refund_terms(rule):
+            return supports_refund_claim(source, label, terms)
+    if rule := question_rule(question, previous_question):
+        fact = refund_fact(folded_claim, rule)
+        if fact is not None:
+            matches = {refund_fact(clause, rule) for clause in folded} - {None}
+            if matches != {fact}:
+                return False
+            # A direct request to quote the clause does not claim that the rule applies
+            # to every customer. The citation displays the neighboring conditions too.
+            quotation = re.search(r"\b(?:quote|trich dan chinh xac)\b", fold_accents(question))
+            exact = normalized_clause(claim) in {normalized_clause(clause) for clause in clauses}
+            return (fact[0] == "valid_invoice" or bool(quotation and exact)
+                    or not any(RULE_QUALIFIER.search(clause) and refund_fact(clause, rule) is None for clause in folded))
+        if rule == "refund_request" and re.fullmatch(r"can (?:cung cap )?ma don hang va bien nhan", folded_claim):
+            return ("cung cap ma don hang va bien nhan" in folded
+                    and bool(re.search(r"\b(?:ma don hang|bien nhan)\b", fold_accents(question))))
+    if subject := coverage_subject(question):
+        aliases = next((terms for terms in COVERAGE_TERMS if subject in terms), {subject})
+        _, parse_claim, _ = ocr_fact_parsers(question)
+        position = parse_claim(folded_claim)
+        facts = {coverage_position(clause, aliases) for clause in folded} - {None}
+        if len(folded) == 2 and folded[1] in {"yeu cau hoa don", "can hoa don"}:
+            eligibility = re.fullmatch(r"(?:ban )?co the yeu cau bao hanh (.+) neu co hoa don", folded_claim)
+            return bool(eligibility and eligibility[1] in aliases and facts == {"covered"})
+        return position is not None and facts == {position} and not any(
+            RULE_QUALIFIER.search(clause) and coverage_position(clause, aliases) is None for clause in folded
+        )
+    if fact := topic_clause(folded_claim, question):
+        matches = {topic_clause(clause, question) for clause in folded} - {None}
+        # A confirmed procedure establishes its PIN length. A length alone cannot establish how it is used.
+        if fact[0] == "pin_digits":
+            matches = {("pin_digits", actual[1]) if actual[0] == "delivery_pin_confirmation" else actual
+                       for actual in matches}
+        elif fact[0] == "delivery_pin_confirmation" and fact in matches:
+            matches.discard(("pin_digits", fact[1]))
+        return matches == {fact} and not any(
+            RULE_QUALIFIER.search(clause) and topic_clause(clause, question) is None for clause in folded
+        )
+    return support_complete_passage(claim, question, clauses)
+
+
+def support_complete_passage(claim, question, clauses):
+    # Exact extracts cannot introduce or omit policy language inside the section.
+    # Require an explicit quotation request; lexical retrieval is not a proof of relevance.
+    if not re.search(r"\b(?:cite|quote|trich dan|nguyen van)\b", fold_accents(question)):
+        return False
+    anchor, _ = query_features(question)
+    anchor -= {"cite", "quote", "trich", "dan", "nguyen", "van", "chinh", "xac", "clause", "dieu", "khoan"}
+    passage = " ".join(clauses)
+    return (bool(anchor) and anchor <= set(words(passage)) and passage.endswith(".")
+            and normalized_clause(claim) == normalized_clause(passage))
+
+
+
+def conflicting_general_facts(claim, question, previous_question, available):
+    raw = " ".join(fold_accents(claim).rstrip(".").split())
+    parse = None
+    if subject := coverage_subject(question):
+        aliases = next((terms for terms in COVERAGE_TERMS if subject in terms), {subject})
+        def parse(clause):
+            return coverage_position(clause, aliases)
+    elif rule := question_rule(question, previous_question):
+        def parse(clause):
+            return refund_fact(clause, rule)
+    if parse is None:
+        return False
+    expected = parse(raw)
+    if expected is None:
+        return False
+    if re.search(r"\b(?:quote|trich dan chinh xac)\b", fold_accents(question)):
+        return False
+    actual = {
+        parse(" ".join(fold_accents(clause).rstrip(".").split()))
+        for source in available.values() for clause in source_clauses(source)
+    } - {None}
+    return bool(actual - {expected})
+
+
+def supported_general_answer(question, previous_question, answer_text, parts, citations, available):
+    if not citations:
+        return False
+    checks = [(answer_text, "supported", citations)]
+    if parts:
+        checks = [(part["text"], part["status"], [available[source_id] for source_id in part["source_ids"]])
+                  for part in parts if part["status"] != "missing"]
+    for claim, status, sources in checks:
+        if status == "conflicting":
+            if not ordered_conflict(question, claim, sources):
+                return False
+        elif (not sources or conflicting_general_facts(claim, question, previous_question, available)
+              or not all(source_supports_claim(claim, source, question, previous_question) for source in sources)):
+            return False
+    return bool(checks)
 
 
 def answer(service, owner, data):
@@ -568,6 +860,9 @@ def answer(service, owner, data):
                    "For a missing part, state only what cannot be established or the fact the customer needs to clarify, with no sources. "
                    "For a conflicting part cite at least two excerpts and explain the discrepancy. "
                    "Use answer as a brief summary when sending parts; the application displays the parts as the answer.")
+        system += (" The server checks complete policy claims, including the event that starts a period and "
+                   "any qualifiers. Prefer the original rule wording where no supported equivalent is clear. "
+                   "Do not combine several assertions under a citation that supports only one.")
         if compare_refunds:
             system += (" For this refund comparison return exactly two supported parts, one for each selected document. "
                        "Name the policy label shown in the excerpt and give its refund percentage and deadline "
@@ -647,23 +942,31 @@ def answer(service, owner, data):
             citations = [available[s] for s in dict.fromkeys(requested)]
         except (KeyError, TypeError, ValueError, Problem):
             raise Problem(502, "AI returned an invalid sourced answer; please retry") from None
-        if compare_refunds and not supported_refund_comparison(parts, available, set(ids)):
-            citations = []
-        if "_ocr_document_facts" in sources[0]:
+        claimed_citations = citations
+        if compare_refunds:
+            if not supported_refund_comparison(parts, available, set(ids)):
+                citations = []
+        elif "_ocr_document_facts" in sources[0]:
             supported = ocr_claim_support(question, answer_text, sources[0]["_ocr_document_facts"], citations)
             if parts and (len(parts) != 1 or parts[0]["status"] != "supported"):
                 supported = set()
             citations = [source for source in citations if source["source_id"] in supported]
             if parts and citations:
                 parts[0]["source_ids"] = [source["source_id"] for source in citations]
+        elif not supported_general_answer(question, previous_question, answer_text, parts, citations, available):
+            citations = []
         if not citations:
-            answer_text = "Tôi không có đủ bằng chứng trong tài liệu để trả lời câu hỏi này."
+            answer_text = INSUFFICIENT_EVIDENCE
             if parts:
                 parts = [{"text": answer_text, "status": "missing", "source_ids": []}]
+        elif parts:
+            # A missing part has no evidence, so never publish its generated text.
+            parts = [part if part["status"] != "missing" else {**part, "text": INSUFFICIENT_EVIDENCE} for part in parts]
+            answer_text = "\n\n".join(part["text"] for part in parts)
+        check_sources(service, owner, claimed_citations, require_published=selected_policy is not None, effective_on=effective_on)
         result = {"answer": answer_text, "citations": citations, "grounded": bool(citations), "model_id": model}
         if parts:
             result["answer_parts"] = parts
-    check_sources(service, owner, result["citations"], require_published=selected_policy is not None, effective_on=effective_on)
     result["citations"] = [public_source(source) for source in result["citations"]]
     result["source_scope"] = scope
     if selected_policy is not None:

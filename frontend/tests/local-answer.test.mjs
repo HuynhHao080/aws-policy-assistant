@@ -6,7 +6,7 @@ const deadline = 'Fictional repair requests can be submitted within 17 calendar 
 const irrelevant = 'Refund requests must be made within 30 days of purchase.';
 const question = 'Trong bao nhiêu ngày kể từ lúc giao hàng có thể gửi yêu cầu sửa chữa?';
 const payload = {question, source_scope:'documents', document_ids:['approved-pdf']};
-const page = (doc_id, n, page_count, chunks) => ({doc_id, page:n, page_count, chunks, title:doc_id});
+const page = (doc_id, n, page_count, chunks) => ({doc_id, page:n, page_count, chunks, title:doc_id, extraction_version:'v1'});
 
 test('answers in the requested PDF scope using an exact excerpt and the actual matching page', async () => {
   const calls = [];
@@ -14,7 +14,7 @@ test('answers in the requested PDF scope using an exact excerpt and the actual m
     calls.push(path);
     return path.endsWith('=1') ? page('approved-pdf',1,2,[irrelevant]) : page('approved-pdf',2,2,[deadline]);
   }, payload, {recentDocuments:[{doc_id:'unselected',status:'processed'}]});
-  assert.deepEqual(calls,['/documents/approved-pdf/text?page=1','/documents/approved-pdf/text?page=2']);
+  assert.deepEqual(calls,['/documents/approved-pdf/text?page=1','/documents/approved-pdf/text?page=2&extraction_version=v1']);
   assert.equal(result.answer,deadline);
   assert.equal(result.citations.length,1);
   assert.equal(result.citations[0].page,2);
@@ -47,7 +47,7 @@ test('combined scope reads published policies and ready PDFs and labels the resu
   const result = await extractAnswer(async path => {
     calls.push(path);
     if (path.startsWith('/policies?')) {
-      return {policies:[{policy_id:'published',title:'Điều khoản A',content:'Yêu cầu sửa chữa sau khi giao hàng phải kèm giấy bảo hành.'}]};
+      return {policies:[{policy_id:'published',current_version_id:'p1',title:'Điều khoản A',content:'Yêu cầu sửa chữa sau khi giao hàng phải kèm giấy bảo hành.'}]};
     }
     return page('approved-pdf',1,1,[deadline]);
   }, {...payload, source_scope:'all', document_ids:[]}, {recentDocuments:[
@@ -76,3 +76,17 @@ test('follows the approved API authorization errors rather than reading a differ
   }, payload), {status:403});
 });
 
+
+
+test('the local reader skips an incomplete page and a page returned under a different version', async () => {
+  const calls = [];
+  const result = await extractAnswer(async path => {
+    calls.push(path);
+    if (path.endsWith('=1')) return {...page('approved-pdf',1,2,[deadline]), truncated:true};
+    return {...page('approved-pdf',2,2,[deadline]), extraction_version:'different'};
+  }, payload);
+  assert.equal(calls[1], '/documents/approved-pdf/text?page=2&extraction_version=v1');
+  assert.equal(result.partial_sources,true);
+  assert.equal(result.grounded,false);
+  assert.deepEqual(result.citations,[]);
+});

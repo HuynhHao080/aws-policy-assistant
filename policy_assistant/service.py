@@ -88,9 +88,13 @@ class Service:
 
     def client(self, name):
         if name not in self._clients:
-            options = {"signature_version": "s3v4", "s3": {"addressing_style": "virtual"}} if name == "s3" else {}
-            endpoint = {"endpoint_url": f"https://s3.{self.region}.amazonaws.com"} if name == "s3" else {}
-            self._clients[name] = boto3.client(name, region_name=self.region, config=Config(connect_timeout=3, read_timeout=75 if name == "lambda" else 35, retries={"max_attempts": 2}, **options), **endpoint)
+            api_name = "s3" if name in ("s3-output", "s3-reconcile") else name
+            options = {"signature_version": "s3v4", "s3": {"addressing_style": "virtual"}} if api_name == "s3" else {}
+            endpoint = {"endpoint_url": f"https://s3.{self.region}.amazonaws.com"} if api_name == "s3" else {}
+            retries = {"total_max_attempts": 1} if name in ("s3-output", "s3-reconcile") else {"max_attempts": 2}
+            read_timeout = {"lambda": 75, "s3-reconcile": 8}.get(name, 35)
+            self._clients[name] = boto3.client(api_name, region_name=self.region, config=Config(
+                connect_timeout=3, read_timeout=read_timeout, retries=retries, **options), **endpoint)
         return self._clients[name]
 
     def reviewer_directory(self):
@@ -222,12 +226,12 @@ class Service:
         persist_session(self, session)
         return result
 
-    def submit(self, owner, data, *, versioned=False):
+    def submit(self, owner, data):
         try:
             from .ingestion import submit
         except ImportError:
             from ingestion import submit
-        return submit(self, owner, data, versioned=versioned)
+        return submit(self, owner, data)
 
     def read_extraction(self, doc):
         """Read a bounded extraction from the server-selected object version."""
@@ -288,15 +292,15 @@ class Service:
         if current.get("status") != "processed" or current.get("extraction_version") != doc["extraction_version"]:
             raise Problem(409, "Document changed while loading extracted text")
         return {"doc_id": doc["doc_id"], "title": current.get("title") or current.get("filename"), "page": page,
-                "page_count": pages, "chunks": chunks, "truncated": truncated}
+                "page_count": pages, "chunks": chunks, "truncated": truncated, "extraction_version": doc["extraction_version"]}
 
     def document_route(self, method, path, owner, data, params):
         if path == "/documents" and method == "GET":
             return self.list_docs(owner, params)
         if path == "/documents/upload-session" and method == "POST":
             return self.upload(owner, data)
-        if method == "POST" and path in ("/documents/submit", "/documents/submit-versioned"):
-            return self.submit(owner, data, versioned=path == "/documents/submit-versioned")
+        if method == "POST" and path == "/documents/submit":
+            return self.submit(owner, data)
         match = re.fullmatch(r"/documents/(doc-[a-f0-9]{32})(?:/(status|download|text))?", path)
         if not match:
             raise Problem(404, "Invalid document endpoint")
@@ -314,8 +318,6 @@ class Service:
                 if "extraction_version" in params and exc.response["Error"]["Code"] in ("404", "NoSuchKey", "NoSuchVersion", "NotFound"):
                     raise Problem(404, "Document version is unavailable") from None
                 raise
-            if "extraction_version" in params:
-                result["extraction_version"] = doc["extraction_version"]
             return result
         if method == "GET" and action == "download":
             if doc["status"] != "processed":
@@ -334,14 +336,30 @@ class Service:
                     **({"source_version": doc["source_version"]} if "source_version" in params else {})}
         if method == "PATCH" and action is None:
             title = text(data.get("title"), "title", 180)
-            self.docs.update_item(Key={"doc_id": doc_id}, UpdateExpression="SET title=:title", ConditionExpression="owner_id=:owner AND #s<>:deleted AND #s<>:deleting", ExpressionAttributeNames={"#s": "status"}, ExpressionAttributeValues={":title": title, ":owner": owner, ":deleted": "deleted", ":deleting": "deleting"})
+            self.docs.update_item(Key={"doc_id": doc_id}, UpdateExpression="SET title=:title", ConditionExpression="owner_id=:owner AND attribute_not_exists(record_type) AND #s<>:deleted AND #s<>:deleting", ExpressionAttributeNames={"#s": "status"}, ExpressionAttributeValues={":title": title, ":owner": owner, ":deleted": "deleted", ":deleting": "deleting"})
             return {"doc_id": doc_id, "title": title}
         if method == "DELETE" and action is None:
             if doc["status"] == "deleting":
                 return {"doc_id": doc_id, "status": "deleting"}
             if doc["status"] == "processing" and int(doc.get("lease_until", 0)) > int(time.time()):
                 raise Problem(409, "Processing is in progress; retry deletion shortly")
-            self.docs.update_item(Key={"doc_id": doc_id}, UpdateExpression="SET #s=:deleting, updated_at=:now, dispatch_id=:dispatch REMOVE lease_until, job_id", ConditionExpression="owner_id=:owner AND #s<>:deleted AND (#s<>:processing OR attribute_not_exists(lease_until) OR lease_until<=:clock)", ExpressionAttributeNames={"#s": "status"}, ExpressionAttributeValues={":owner": owner, ":deleting": "deleting", ":deleted": "deleted", ":processing": "processing", ":clock": int(time.time()), ":now": now(), ":dispatch": uuid4().hex})
+            try:
+                self.docs.update_item(
+                    Key={"doc_id": doc_id},
+                    UpdateExpression="SET #s=:deleting, updated_at=:now, dispatch_id=:dispatch REMOVE lease_until, job_id",
+                    ConditionExpression=("owner_id=:owner AND attribute_not_exists(record_type) AND #s<>:deleted "
+                                         "AND #s<>:deleting AND (#s<>:processing OR attribute_not_exists(lease_until) OR lease_until<=:clock)"),
+                    ExpressionAttributeNames={"#s": "status"},
+                    ExpressionAttributeValues={":owner": owner, ":deleting": "deleting", ":deleted": "deleted",
+                                               ":processing": "processing", ":clock": int(time.time()), ":now": now(),
+                                               ":dispatch": uuid4().hex},
+                )
+            except ClientError as exc:
+                if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                    raise
+                current = self.docs.get_item(Key={"doc_id": doc_id}, ConsistentRead=True).get("Item", {})
+                if current.get("owner_id") != owner or current.get("record_type") or current.get("status") != "deleting":
+                    raise
             return {"doc_id": doc_id, "status": "deleting"}
         raise Problem(405, "Method not allowed")
 
@@ -448,6 +466,39 @@ class Service:
             return handle(self, method, path, owner, data, params, correlation_id)
         raise Problem(404, "Invalid administrator endpoint")
 
+    def request_account_deletion(self, owner, username):
+        job_id = "account-" + owner
+        usage = self.table("USAGE_TABLE_NAME")
+        guard = {"pk": f"account#{owner}", "state": "deleting"}
+        existing = self.docs.get_item(Key={"doc_id": job_id}, ConsistentRead=True).get("Item")
+        if not existing:
+            stamp = now()
+            job = {"doc_id": job_id, "record_type": "account_deletion", "owner_id": owner,
+                   "username": username, "status": "deleting", "created_at": stamp,
+                   "updated_at": stamp, "dispatch_id": uuid4().hex}
+            serialize = TypeSerializer().serialize
+            try:
+                self.client("dynamodb").transact_write_items(TransactItems=[
+                    {"Put": {"TableName": usage.name, "Item": {k: serialize(v) for k, v in guard.items()}}},
+                    {"Put": {"TableName": self.docs.name, "Item": {k: serialize(v) for k, v in job.items()},
+                             "ConditionExpression": "attribute_not_exists(doc_id)"}},
+                ], ClientRequestToken=uuid4().hex)
+            except ClientError as exc:
+                if exc.response["Error"]["Code"] != "TransactionCanceledException":
+                    raise
+                existing = self.docs.get_item(Key={"doc_id": job_id}, ConsistentRead=True).get("Item")
+                if not existing:
+                    raise
+            else:
+                return {"status": "deleting", "message": "Your account and private documents are scheduled for permanent deletion."}
+        if (existing.get("owner_id") != owner or existing.get("record_type") != "account_deletion"
+                or existing.get("status") not in ("deleting", "deleted")):
+            raise Problem(409, "Account deletion state requires operator review")
+        if existing["status"] == "deleting":
+            # Upgrade the guard of a legacy in-progress job if the owner replays the request.
+            usage.put_item(Item=guard)
+        return {"status": existing["status"], "message": "Account deletion has already been accepted."}
+
     def handle(self, event, method, path, actor, rule):
         owner = actor.subject
         params = event.get("queryStringParameters") or {}
@@ -462,17 +513,7 @@ class Service:
             username = actor.username
             if not username or not username.strip() or len(username) > 128:
                 raise AuthorizationError(401)
-            self.table("USAGE_TABLE_NAME").put_item(Item={"pk": f"account#{owner}", "state": "deleting", "expires_at": int(time.time()) + 65 * 86400})
-            job_id = "account-" + owner
-            existing = self.docs.get_item(Key={"doc_id": job_id}, ConsistentRead=True).get("Item")
-            if existing:
-                if existing.get("owner_id") != owner or existing.get("record_type") != "account_deletion":
-                    raise Problem(409, "Account deletion state requires operator review")
-                if existing.get("status") in ("deleting", "deleted"):
-                    return {"status": existing["status"], "message": "Account deletion has already been accepted."}
-            stamp = now()
-            self.docs.put_item(Item={"doc_id": job_id, "record_type": "account_deletion", "owner_id": owner, "username": username, "status": "deleting", "created_at": stamp, "updated_at": stamp, "dispatch_id": uuid4().hex})
-            return {"status": "deleting", "message": "Your account and private documents are scheduled for permanent deletion."}
+            return self.request_account_deletion(owner, username)
         account = self.table("USAGE_TABLE_NAME").get_item(Key={"pk": f"account#{owner}"}, ConsistentRead=True).get("Item", {})
         if account.get("state") == "deleting":
             raise Problem(410, "Account deletion is in progress")

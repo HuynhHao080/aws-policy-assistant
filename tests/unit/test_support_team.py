@@ -177,6 +177,7 @@ def test_internal_notes_do_not_enter_ai_sources_or_private_history(support, ai):
     marker = 'PRIVATE-TEAM-REFUND-SECRET'
     assert action(original, 'note', note=marker)[0] == 200
     app.table.put_item(Item={'policy_id': 'SHARED', 'title': 'Refund policy', 'content': 'Refund within 7 days.', 'publication_state': 'published'})
+    ai.answer = {"answer": "Refund within seven days.", "sources": ["S1"]}
     code, answer = request('/ask', 'POST', data={'question': 'Refund deadline?', 'source_scope': 'policies'})
     assert code == 200 and answer['grounded']
     assert marker not in json.dumps([answer, ai.calls, request('/conversations')[1]])

@@ -38,7 +38,8 @@ def day(monkeypatch):
 
 
 def seed(**window):
-    item = {'policy_id': 'DATE-POLICY', **FIELDS, 'publication_state': 'published',
+    item = {'policy_id': 'DATE-POLICY', **FIELDS, 'content': 'Refund requests must be made within 30 days.',
+            'publication_state': 'published',
             'title_lower': FIELDS['title'].lower(), 'category_lower': FIELDS['category'].lower(),
             'content_lower': FIELDS['content'].lower(), 'keywords_lower': ['refund'], **window}
     app.table.put_item(Item=item)

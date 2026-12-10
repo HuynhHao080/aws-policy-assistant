@@ -57,7 +57,7 @@ def test_multi_part_answer_preserves_only_verified_source_links(services, ai, mo
         "answer": "Model summary is not used.",
         "sources": ["S1"],
         "parts": [
-            {"text": "The refund deadline comes from the PDF.", "status": "supported", "sources": ["S1"]},
+            {"text": "Refunds must be requested within 30 days.", "status": "supported", "sources": ["S1"]},
             {"text": "The shipping fee is unspecified.", "status": "missing", "sources": []},
         ],
     })
@@ -67,6 +67,7 @@ def test_multi_part_answer_preserves_only_verified_source_links(services, ai, mo
     assert code == 200 and result["grounded"]
     assert [part["source_ids"] for part in result["answer_parts"]] == [["S1"], []]
     assert "Model summary" not in result["answer"]
+    assert "shipping fee is unspecified" not in result["answer"]
     assert result["citations"][0]["source_id"] == "S1"
     assert request("/conversations")[1]["conversations"][0]["answer_parts"] == result["answer_parts"]
 
