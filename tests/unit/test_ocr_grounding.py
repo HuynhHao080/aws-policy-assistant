@@ -241,11 +241,13 @@ def test_single_ocr_fact_prompt_excludes_unrelated_examples(ai, processed_scan, 
 
 @pytest.mark.parametrize(("answer", "expected"), [
     ('The maximum processing time is 5 business days. Quoted sentence: "Maximum processing time is 5 business days."', True),
+    ('The maximum processing time is 5 business days. Supporting sentence (original language): "Maximum processing time is 5 business days."', True),
     ('Five working days. Source quote: “Maximum processing time is 5 business days.”', True),
     ('5 business days. Quoted sentence: "Maximum processing time is five working days."', False),
     ('6 business days. Quoted sentence: "Maximum processing time is 5 business days."', False),
     ('5 business days. Quoted sentence: "Maximum processing time is 5 business days." No approval needed.', False),
     ('5 calendar days. Quoted sentence: "Maximum processing time is 5 business days."', False),
+    ('5 business days. Eligibility waived: "Maximum processing time is 5 business days."', False),
 ])
 def test_redundant_ocr_quote_must_repeat_the_same_fact_and_be_verbatim(ai, processed_scan, monkeypatch, answer, expected):
     doc = processed_scan(FIXTURE_PAGES)
@@ -258,3 +260,14 @@ def test_redundant_ocr_quote_must_repeat_the_same_fact_and_be_verbatim(ai, proce
         assert [source["page"] for source in result["citations"]] == [2]
     else:
         assert result["citations"] == []
+
+
+def test_redundant_quote_support_uses_the_source_duration_not_a_fixed_answer(ai, processed_scan, monkeypatch):
+    clause = "Maximum processing time is 12 calendar days."
+    doc = processed_scan([[EXCLUSION], [clause]])
+    answer = f'12 calendar days. Source excerpt: "{clause}"'
+    generate(monkeypatch, ai, answer, [2])
+    status, result = ask_documents(MAXIMUM, [doc])
+    assert status == 200 and result["grounded"] is True
+    assert result["answer"] == "12 calendar days."
+    assert [source["page"] for source in result["citations"]] == [2]

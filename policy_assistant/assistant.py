@@ -549,7 +549,8 @@ def ocr_answer_support(question, answer_text, document_facts, citations):
     # Keep a single claim when the provider follows it with the same source quote.
     # Both forms must independently pass the existing fact, conflict and citation checks.
     duplicate = re.fullmatch(
-        r'(?P<claim>[^\n]+?[.!])\s+(?:quoted sentence|source quote):\s*'
+        r'(?P<claim>[^\n]+?[.!])\s+(?:quoted|supporting|source|original) '
+        r'(?:sentence|quote|excerpt|clause|text)(?: \((?:in the )?original language\))?:\s*'
         r'(?:"(?P<straight>[^"\n]+)"|“(?P<curly>[^”\n]+)”)',
         answer_text.strip(), re.IGNORECASE,
     )
@@ -902,10 +903,11 @@ def answer(service, owner, data):
         if "_ocr_document_facts" in sources[0]:
             system = (
                 "Answer only the single fact asked about in the provided excerpts. "
-                "Quote the entire sentence establishing that fact in its original language. "
+                "Put just the complete source sentence in answer, exactly once, in its original language. "
                 "Preserve the exact value, unit, negation and any qualifier. "
                 "Do not add other rules, triggers, commentary, or advice. "
                 "Return emit_policy_answer with answer and sources, without parts. "
+                "Use sources for citations. Leave out headings, quote labels and repeated sentences. "
                 "Cite only the source containing the complete rule. If the evidence is "
                 "missing, conflicting or incomplete, abstain and return no source IDs."
             )
