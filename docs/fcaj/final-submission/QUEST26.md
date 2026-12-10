@@ -102,3 +102,49 @@ python -B -m scripts.ss1_isolated_operations recovery cleanup --live --bundle $b
 Nếu bỏ phép thử SNS, `document-dlq cleanup` chỉ đối soát DLQ rồi dọn receipt đã xác minh. Với timeout hoặc write mơ hồ, giữ journal, kiểm trạng thái và tiếp tục thu bằng chứng. Match không rõ, email sai scope hay có message lạ thì giữ lại để điều tra. Chạy thêm tải hoạt động cùng thời điểm sẽ làm mất tương quan của ca synthetic; giữ stack yên trong cửa sổ kiểm tra. Không coi kịch bản chuẩn bị và mock là kết quả live.
 
 Tài liệu dịch vụ về [DynamoDB OnFailure](https://docs.aws.amazon.com/lambda/latest/dg/services-dynamodb-errors.html), [thuộc tính nguồn SQS](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_Message.html) và [CloudWatch/SNS](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/Notify_Users_Alarm_Changes.html).
+
+
+## Chốt QUEST 26 — Timeout thật, mất biên nhận PUT và trace từng cạnh
+
+Các bước dưới đây sẵn sàng chạy sau khi tài khoản cô lập đủ điều kiện. Chỉ chạy từng ca trên `policyos-ss1-acceptance` trong tài khoản `308374654946`, với stack yên và phiên MFA đã xác minh. Layer QA tạm thời gọi lại handler nguyên bản từ ZIP đã ghim. Chỉ sửa Handler, Layers và Environment trong cửa sổ thử nghiệm. Cần quyền riêng để phát hành/xóa đúng layer QA và cập nhật/khôi phục đúng Lambda cô lập. Giữ nguyên template, code hash, timeout, mapping, IAM và toàn bộ artifact phát hành.
+
+~~~powershell
+$case = 'hard-timeout' # hoặc 'lost-put' hoặc 'trace'
+$proof = Join-Path $state ('advanced-' + $case)
+$layer = Join-Path $state 'policyos-ss1-qa-probe.zip'
+python -B -m scripts.ss1_advanced_evidence pack $layer # tạo một lần và dùng lại
+python -B -m scripts.ss1_advanced_evidence stage-fixture --live --case $case --proof $proof --bundle $bundle --fixtures $fixtures
+~~~
+
+`stage-fixture` tạo tài khoản synthetic, một phiên strict và đúng một version PDF tại quarantine. Chưa submit. `binding.json` nhận physical ARN, account, stream, queues và receipt của PDF từ stack đã xác minh.
+
+1. Xác minh danh tính AWS cô lập và các digest đã ghim trước các thao tác live. Dùng `binding.json` để đọc `GetFunctionConfiguration` cho Worker; ca `trace` đọc thêm API, Dispatcher và Parser. Lưu nguyên phản hồi thành `<LogicalId>.before.json` trong thư mục riêng. Lưu `worker-mapping.json`, thêm `dispatcher-mapping.json` cho trace, và `document-queue.json` từ GetQueueAttributes cho timeout. Không đưa môi trường Lambda, token hoặc file bằng chứng thô vào gói nộp.
+2. Phát hành **chỉ** layer ZIP QA đã kiểm hash với tên `policyos-ss1-qa-probe` trong tài khoản cô lập. Dùng ARN phiên bản chính xác để tạo lệnh cục bộ. Mỗi lần apply hoặc restore chạy với RevisionId đã kiểm tra. Dừng nếu readback báo drift hoặc Lambda chưa Active/Successful.
+
+~~~powershell
+python -B -m scripts.ss1_advanced_evidence plan --case $case --proof $proof --bundle $bundle --layer $verifiedLayerVersionArn
+# Với từng <LogicalId> của ca, sau khi kiểm danh tính:
+aws lambda update-function-configuration --profile policyos-bootstrap --region ap-southeast-1 --cli-input-json "file://$proof/<LogicalId>.apply.json"
+# Đợi Active / LastUpdateStatus Successful rồi đọc lại mỗi Lambda.
+python -B -m scripts.ss1_advanced_evidence submit-fixture --live --case $case --proof $proof --bundle $bundle
+~~~
+
+| Ca | Điều kiện đạt và thứ tự thu |
+|---|---|
+| `hard-timeout` | Worker đọc đúng VersionId, sau đó chờ quá thời hạn Lambda thật. Không giảm timeout của function. Lưu cả ba platform timeout REPORT ứng với ba lần nhận **cùng message ID và dispatch generation**. Đợi SQS tự chuyển vào Document DLQ theo cấu hình MaxReceiveCount=3. Lưu receipt đúng source (trong `dlq.json`) và metadata failed/processing_retry_limit (`result.json`) trước khi xóa. Giữ bằng chứng Recovery giữ nguyên generation. |
+| `lost-put` | Worker gửi một PUT thật, adapter ghi 200, S3 request ID và VersionId rồi chặn receipt trên đường về ứng dụng. Lưu trạng thái armed/unseen trước khi thử lại. Chạy `delete-fixture` khi dữ liệu còn armed; lệnh tự lưu `before-delete.json`. Đối chiếu tombstone owner-free, list đúng version, checkpoint và delete một operation trong cùng invocation. Xác nhận terminal và không seal VersionId đã mất receipt. Đây là fault ở biên nhận ứng dụng với S3 PUT thật. |
+| `trace` | Giữ `result.json` processed và nối API Gateway request ID → transaction DynamoDB → stream ARN/sequence → Dispatcher invocation → queue URL/SQS MessageId → Worker invocation và S3 VersionId → Parser RequestResponse và correlation token → hai output versions → metadata commit. Token trace được thêm riêng cho Parser trong ca QA; payload PDF và nội dung URL tải chỉ nằm trong bộ nhớ. Dùng bằng chứng này cho các dòng 13–16, 18, 36, 39, 41–43, 55 theo phạm vi quan sát. Kiểm lỗi DLQ và các ca phân quyền vẫn có bằng chứng riêng. |
+
+Sau khi lưu kết quả, xóa fixture qua API của chủ sở hữu, xác minh cleanup bằng runner hiện có, và thu `deleted.json` qua DynamoDB GetItem đọc nhất quán. Giữ ba kết quả ListObjectVersions cho prefix tuyệt đối `documents/<doc>/`, `quarantine/<doc>/` và `uploads/<doc>/` thành `documents.versions.json`, `quarantine.versions.json` và `uploads.versions.json`. Chỉ xóa message DLQ sau khi đối chiếu đúng body/generation và source ARN. Dùng receipt exact và kiểm queue trở về mức nền; giữ nguyên message lạ. Snapshot DynamoDB có định dạng GetItem gốc. Với từng Lambda, lưu phản hồi FilterLogEvents đầy đủ của đúng log group và cửa sổ UTC thành `<LogicalId>.logs.json`; giữ cả `SS1TRACE` và platform REPORT. Export phân trang còn thiếu không đủ nghiệm thu.
+
+~~~powershell
+python -B -m scripts.ss1_advanced_evidence delete-fixture --live --case $case --proof $proof --bundle $bundle
+python -B -m scripts.ss1_isolated_acceptance cleanup --bundle $bundle --fixtures $fixtures --run-dir $proof
+# Đọc config mới nhất của từng Lambda thành <LogicalId>.armed.json trước khi lập restore.
+python -B -m scripts.ss1_advanced_evidence prepare-restore --case $case --proof $proof --bundle $bundle
+aws lambda update-function-configuration --profile policyos-bootstrap --region ap-southeast-1 --cli-input-json "file://$proof/<LogicalId>.restore.json"
+# Đọc lại thành <LogicalId>.after.json và kiểm toàn bộ bằng chứng.
+python -B -m scripts.ss1_advanced_evidence verify --case $case --proof $proof --bundle $bundle
+~~~
+
+Khôi phục config cả khi ca thất bại. Nếu response apply/restore mơ hồ hoặc RevisionId lệch, đọc lại trước khi quyết định, không tự gửi lại. Sau khi mọi cấu hình khớp baseline và fixture đã dọn, gỡ đúng phiên bản layer do ca này tạo khi xác nhận không còn Lambda sử dụng. Nếu thiếu báo cáo runtime, receipt native, hợp nhất operation, inventory terminal hoặc restore thì giữ dòng tương ứng mở. Toàn bộ công việc lưu trong QUEST 26; chỉ phần chuẩn bị ngoại tuyến được hoàn tất.
