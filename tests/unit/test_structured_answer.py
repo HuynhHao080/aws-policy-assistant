@@ -113,3 +113,22 @@ def test_invalid_part_evidence_is_rejected(services, ai, monkeypatch, status, so
     }))
     assert request("/ask", "POST", data={"question": "Refund deadline?", "document_ids": [data["doc_id"]]})[0] == 502
     assert request("/conversations")[1]["conversations"] == []
+
+def test_verbatim_document_quote_prompt_does_not_supply_a_refund_trigger(services, ai, monkeypatch):
+    doc = ready(services)
+    observed = []
+
+    def converse(**options):
+        observed.append(options["system"][0]["text"])
+        return response({"answer": "Refunds must be requested within 30 days.", "sources": ["S1"]})
+
+    monkeypatch.setattr(ai, "converse", converse)
+    code, result = request("/ask", "POST", data={
+        "question": "Quote the exact clause about the refund deadline.",
+        "source_scope": "documents",
+        "document_ids": [doc["doc_id"]],
+    })
+    assert code == 200 and result["grounded"] is True
+    prompt, = observed
+    assert "verbatim from the supplied" in prompt and "without parts" in prompt
+    assert "staff" not in prompt and "Example safe wording" not in prompt

@@ -208,3 +208,24 @@ def test_ocr_coverage_does_not_drop_explicit_receipt_qualification(ai, processed
     generate(monkeypatch, ai, "Yes, electronics are covered.", [1])
     status, result = ask_documents(COVERAGE, [doc])
     assert status == 200 and result["grounded"] is False and result["citations"] == []
+
+@pytest.mark.parametrize(("question", "page", "answer"), [
+    (MAXIMUM, 2, "Thời gian xử lý tối đa là 5 ngày làm việc."),
+    (COVERAGE, 1, "Chính sách không bao gồm thiết bị điện tử."),
+])
+def test_single_ocr_fact_prompt_excludes_unrelated_examples(ai, processed_scan, monkeypatch, question, page, answer):
+    doc = processed_scan(FIXTURE_PAGES)
+
+    def converse(**options):
+        prompt = options["system"][0]["text"]
+        assert "single fact asked about" in prompt and "without parts" in prompt
+        assert "Example safe wording" not in prompt
+        sources = json.loads(options["messages"][0]["content"][0]["text"])["source_data"]
+        source, = [item for item in sources if item["page"] == page]
+        return response({"answer": answer, "sources": [source["source_id"]]})
+
+    monkeypatch.setattr(ai, "converse", converse)
+    status, result = ask_documents(question, [doc])
+    assert status == 200 and result["grounded"] is True
+    assert result["answer"] == answer
+    assert [source["page"] for source in result["citations"]] == [page]

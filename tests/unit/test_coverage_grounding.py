@@ -168,6 +168,10 @@ def test_verified_f1_and_c1_still_have_their_respective_page_evidence(ai, servic
     doc_id = ready_pdf(services, raw)
 
     def answer_page(**options):
+        if page == 1:
+            prompt = options["system"][0]["text"]
+            assert "Never turn that condition into a deadline to submit" in prompt
+            assert "Example safe wording" not in prompt
         sources = json.loads(options["messages"][0]["content"][0]["text"])["source_data"]
         selected = [source["source_id"] for source in sources if source["page"] == page]
         assert selected
@@ -178,6 +182,27 @@ def test_verified_f1_and_c1_still_have_their_respective_page_evidence(ai, servic
     assert status == 200 and result["grounded"] is True
     assert result["answer"] == claim
     assert [(citation["doc_id"], citation["page"]) for citation in result["citations"]] == [(doc_id, page)]
+
+
+def test_invoice_window_does_not_support_an_explicit_filing_deadline(ai, services):
+    doc = ready_pdf(services, pdf_bytes("Khach hang phai co hoa don hop le trong vong 30 ngay ke tu ngay mua."))
+    ai.answer = {"answer": "Yêu cầu hoàn tiền trong 30 ngày kể từ ngày mua.", "sources": ["S1"]}
+    status, result = ask_documents("Thời hạn nộp yêu cầu hoàn tiền là bao lâu?", [doc])
+    assert status == 200
+    assert result["grounded"] is False and result["citations"] == []
+
+
+@pytest.mark.parametrize(("question", "fabricated"), [
+    ("Phí giao hàng quốc tế là bao nhiêu?", "Phí giao hàng quốc tế là 100.000 đồng."),
+    ("Chính sách có bảo vệ thời trang không?", "Chính sách có bảo vệ thời trang."),
+])
+def test_unsupported_shipping_and_coverage_still_abstain(ai, services, question, fabricated):
+    doc = ready_pdf(services, pdf_bytes("Domestic orders only. Refund requests are processed within 7 business days."))
+    ai.answer = {"answer": fabricated, "sources": ["S1"]}
+    status, result = ask_documents(question, [doc])
+    assert status == 200
+    assert result["grounded"] is False and result["citations"] == []
+    assert fabricated not in result["answer"]
 
 
 def test_adjacent_numbered_section_can_qualify_the_selected_claim(ai):
