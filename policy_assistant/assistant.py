@@ -243,10 +243,12 @@ def retrieve(service, owner, question, doc_ids, source_scope="all", previous_que
                                **({"section_id": clause[1]} if clause else {}),
                                "_section_text": chunk["section_text"], "_complete_section": chunk["section_complete"],
                                **{k: policy[k] for k in DATE_FIELDS if k in policy}})
-    if ocr_fact_query and ocr_fact_query[2]:
-        # Recognized aliases must reach the same lexical ranker and conflict check.
+    if ocr_fact_query:
+        # Context without the requested fact cannot support this OCR answer.
+        # The accumulated document facts still include conflicting/qualified clauses.
         candidates = [source for source in candidates if source["_ocr_facts"]]
-        question += " " + " ".join(sorted(ocr_fact_query[2]))
+        if ocr_fact_query[2]:
+            question += " " + " ".join(sorted(ocr_fact_query[2]))
     elif coverage := coverage_clause_pattern(question):
         candidates = [
             source for source in candidates
@@ -874,9 +876,9 @@ def answer(service, owner, data):
         if "_ocr_document_facts" in sources[0]:
             system = (
                 "Answer only the single fact asked about in the provided excerpts. "
-                "Use one short plain-text sentence. Preserve the exact value, unit, "
-                "negation and any qualifier. Use the source wording if a translation is "
-                "uncertain. Do not add other rules, triggers, commentary, or advice. "
+                "Quote the entire sentence establishing that fact in its original language. "
+                "Preserve the exact value, unit, negation and any qualifier. "
+                "Do not add other rules, triggers, commentary, or advice. "
                 "Return emit_policy_answer with answer and sources, without parts. "
                 "Cite only the source containing the complete rule. If the evidence is "
                 "missing, conflicting or incomplete, abstain and return no source IDs."

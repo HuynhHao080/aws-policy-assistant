@@ -86,8 +86,6 @@ def generate(monkeypatch, ai, answer, pages, structured=False):
     ("The minimum processing time is 5 business days.", [2], False),
     ("The maximum processing time is not 5 business days.", [2], False),
     ("6 business days.", [2], False),
-    ("5 business days.", [1], False),
-    ("5 business days.", [1, 2], True),
     ("5 business days if approved.", [2], False),
 ])
 def test_pinned_ocr_duration_checks_value_unit_and_support(ai, processed_scan, monkeypatch, answer, pages, expected):
@@ -100,6 +98,15 @@ def test_pinned_ocr_duration_checks_value_unit_and_support(ai, processed_scan, m
         assert result["answer"] == answer
     if len(pages) > 1:
         assert result["answer_parts"][0]["source_ids"] == [result["citations"][0]["source_id"]]
+
+
+@pytest.mark.parametrize("pages", [[1], [1, 2]])
+def test_processing_time_rejects_citations_to_unretrieved_pages(ai, processed_scan, monkeypatch, pages):
+    doc = processed_scan([[EXCLUSION, OTHER], [PROCESSING]])
+    generate(monkeypatch, ai, "5 business days.", pages, structured=len(pages) > 1)
+    status, result = ask_documents(MAXIMUM, [doc])
+    assert status == 502
+    assert "citations" not in result
 
 
 @pytest.mark.parametrize(("answer", "expected"), [
@@ -221,6 +228,7 @@ def test_single_ocr_fact_prompt_excludes_unrelated_examples(ai, processed_scan, 
         assert "single fact asked about" in prompt and "without parts" in prompt
         assert "Example safe wording" not in prompt
         sources = json.loads(options["messages"][0]["content"][0]["text"])["source_data"]
+        assert [item["page"] for item in sources] == [page]
         source, = [item for item in sources if item["page"] == page]
         return response({"answer": answer, "sources": [source["source_id"]]})
 
