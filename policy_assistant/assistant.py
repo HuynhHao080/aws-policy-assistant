@@ -542,6 +542,32 @@ def ocr_claim_support(question, answer_text, document_facts, citations):
     return {source["source_id"] for source in citations if source["_ocr_facts"] == {expected}}
 
 
+def ocr_answer_support(question, answer_text, document_facts, citations):
+    supported = ocr_claim_support(question, answer_text, document_facts, citations)
+    if supported:
+        return answer_text, supported
+    # Keep a single claim when the provider follows it with the same source quote.
+    # Both forms must independently pass the existing fact, conflict and citation checks.
+    duplicate = re.fullmatch(
+        r'(?P<claim>[^\n]+?[.!])\s+(?:quoted sentence|source quote):\s*'
+        r'(?:"(?P<straight>[^"\n]+)"|“(?P<curly>[^”\n]+)”)',
+        answer_text.strip(), re.IGNORECASE,
+    )
+    if duplicate is None:
+        return answer_text, set()
+    claim = duplicate["claim"]
+    quote = duplicate["straight"] or duplicate["curly"]
+    supported = (
+        ocr_claim_support(question, claim, document_facts, citations)
+        & ocr_claim_support(question, quote, document_facts, citations)
+    )
+    exact = {
+        source["source_id"] for source in citations
+        if source["source_id"] in supported and normalized_clause(quote) in normalized_clause(source["excerpt"])
+    }
+    return (claim, exact) if exact else (answer_text, set())
+
+
 INSUFFICIENT_EVIDENCE = "Tôi không có đủ bằng chứng trong tài liệu để trả lời câu hỏi này."
 REFUND_REQUEST_DEADLINE = re.compile(
     r"(?:refund requests? (?:must be made|must be submitted|are accepted|must be filed|must be requested)|"
@@ -982,11 +1008,14 @@ def answer(service, owner, data):
             if not supported_refund_comparison(parts, available, set(ids)):
                 citations = []
         elif "_ocr_document_facts" in sources[0]:
-            supported = ocr_claim_support(question, answer_text, sources[0]["_ocr_document_facts"], citations)
+            answer_text, supported = ocr_answer_support(
+                question, answer_text, sources[0]["_ocr_document_facts"], citations,
+            )
             if parts and (len(parts) != 1 or parts[0]["status"] != "supported"):
                 supported = set()
             citations = [source for source in citations if source["source_id"] in supported]
             if parts and citations:
+                parts[0]["text"] = answer_text
                 parts[0]["source_ids"] = [source["source_id"] for source in citations]
         elif not supported_general_answer(question, previous_question, answer_text, parts, citations, available):
             citations = []
