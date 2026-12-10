@@ -1400,7 +1400,7 @@ test('session with Bedrock off answers from a real-format PDF response and keeps
  const doc={doc_id:'approved-pdf',title:'Repair policy',status:'processed',page_count:1};
  const f=await fixture(t,{aiAvailable:false, permissions:['answers.ask'], confirm:()=>true, override:(key,opts)=>{
    if(key==='/documents')return json({documents:[doc],next_token:null});
-   if(key==='/documents/approved-pdf/text')return json({doc_id:doc.doc_id,page:1,page_count:1,chunks:[sentence],title:doc.title});
+   if(key==='/documents/approved-pdf/text')return json({doc_id:doc.doc_id,page:1,page_count:1,chunks:[sentence],title:doc.title,extraction_version:'v1'});
    if(key==='/ask')throw new Error('Must not send the question to R3 in extractive mode');
  }});
  await until(()=>f.$('source-selector').querySelector('input'));
@@ -1414,7 +1414,7 @@ test('session with Bedrock off answers from a real-format PDF response and keeps
  assert.equal(f.calls.filter(call=>call.key==='/ask').length,0);
  f.$('answer-area').querySelector('.citation-card').click();
  assert.match(f.$('policy-dialog-content').textContent,/17 calendar days/);
- const button=[...f.$('policy-dialog-content').querySelectorAll('button')].find(control=>control.textContent==='Mở trang PDF hiện tại');
+ const button=[...f.$('policy-dialog-content').querySelectorAll('button')].find(control=>control.textContent==='Xem văn bản trang');
  button.click();
  await until(()=>f.$('document-text-content').textContent.includes('17 calendar days'));
  assert.equal(f.$('document-citation-preview').querySelector('mark').textContent, sentence);
@@ -1432,7 +1432,7 @@ test('session with Bedrock off answers from a real-format PDF response and keeps
 test('a stale Bedrock status switches to source extraction only for the explicit disabled response', async t => {
  const f=await fixture(t,{permissions:['answers.ask'],override:(key)=>{
    if(key==='/ask')return json({message:'AI inference is disabled'},503);
-   if(key==='/policies')return json({policies:[{policy_id:'repair',title:'Sửa chữa',content:'Yêu cầu sửa chữa có thể gửi trong 17 ngày kể từ khi giao hàng.'}],next_token:null});
+   if(key==='/policies')return json({policies:[{policy_id:'repair',current_version_id:'v1',title:'Sửa chữa',content:'Yêu cầu sửa chữa có thể gửi trong 17 ngày kể từ khi giao hàng.'}],next_token:null});
  }});
  f.$('source-scope').value='policies';
  f.$('question').value='Bao nhiêu ngày để gửi yêu cầu sửa chữa sau khi giao hàng?';
@@ -1449,6 +1449,7 @@ test('user can opt into cited excerpts without invoking the configured model', a
     override: key => key === '/policies' ? json({
       policies: [{
         policy_id: 'repair',
+        current_version_id: 'v1',
         title: 'Sửa chữa',
         content: 'Yêu cầu sửa chữa có thể gửi trong 17 ngày kể từ khi giao hàng.',
       }],

@@ -16,7 +16,7 @@ PUBLIC = "/policies/VERSIONED"
 EDITOR = {"cognito:groups": ["policy-editors"]}
 APPROVER = {"cognito:groups": ["policy-approvers"]}
 PUBLISHER = {"cognito:groups": ["policy-publishers"]}
-FIELDS = {"title": "Refund policy", "category": "Support", "content": "1. Refund within 30 days.", "keywords": ["refund"]}
+FIELDS = {"title": "Refund policy", "category": "Support", "content": "1. Refund requests must be made within 30 days.", "keywords": ["refund"]}
 
 
 def mutation(action, revision=None, fields=None, owner="alice", claims=EDITOR):

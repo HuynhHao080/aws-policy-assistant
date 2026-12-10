@@ -86,8 +86,6 @@ def generate(monkeypatch, ai, answer, pages, structured=False):
     ("The minimum processing time is 5 business days.", [2], False),
     ("The maximum processing time is not 5 business days.", [2], False),
     ("6 business days.", [2], False),
-    ("5 business days.", [1], False),
-    ("5 business days.", [1, 2], True),
     ("5 business days if approved.", [2], False),
 ])
 def test_pinned_ocr_duration_checks_value_unit_and_support(ai, processed_scan, monkeypatch, answer, pages, expected):
@@ -100,6 +98,15 @@ def test_pinned_ocr_duration_checks_value_unit_and_support(ai, processed_scan, m
         assert result["answer"] == answer
     if len(pages) > 1:
         assert result["answer_parts"][0]["source_ids"] == [result["citations"][0]["source_id"]]
+
+
+@pytest.mark.parametrize("pages", [[1], [1, 2]])
+def test_processing_time_rejects_citations_to_unretrieved_pages(ai, processed_scan, monkeypatch, pages):
+    doc = processed_scan([[EXCLUSION, OTHER], [PROCESSING]])
+    generate(monkeypatch, ai, "5 business days.", pages, structured=len(pages) > 1)
+    status, result = ask_documents(MAXIMUM, [doc])
+    assert status == 502
+    assert "citations" not in result
 
 
 @pytest.mark.parametrize(("answer", "expected"), [
@@ -201,3 +208,66 @@ def test_ocr_overlap_cannot_strip_preceding_qualifier(ai, processed_scan, monkey
     generate(monkeypatch, ai, answer, [1])
     status, result = ask_documents(question, [doc])
     assert status == 200 and result["grounded"] is False and result["citations"] == []
+
+
+def test_ocr_coverage_does_not_drop_explicit_receipt_qualification(ai, processed_scan, monkeypatch):
+    doc = processed_scan([["Electronics are covered.", "An original receipt is required to claim coverage."], [OTHER]])
+    generate(monkeypatch, ai, "Yes, electronics are covered.", [1])
+    status, result = ask_documents(COVERAGE, [doc])
+    assert status == 200 and result["grounded"] is False and result["citations"] == []
+
+@pytest.mark.parametrize(("question", "page", "answer"), [
+    (MAXIMUM, 2, "Thời gian xử lý tối đa là 5 ngày làm việc."),
+    (COVERAGE, 1, "Chính sách không bao gồm thiết bị điện tử."),
+])
+def test_single_ocr_fact_prompt_excludes_unrelated_examples(ai, processed_scan, monkeypatch, question, page, answer):
+    doc = processed_scan(FIXTURE_PAGES)
+
+    def converse(**options):
+        prompt = options["system"][0]["text"]
+        assert "single fact asked about" in prompt and "without parts" in prompt
+        assert "Example safe wording" not in prompt
+        sources = json.loads(options["messages"][0]["content"][0]["text"])["source_data"]
+        assert [item["page"] for item in sources] == [page]
+        source, = [item for item in sources if item["page"] == page]
+        return response({"answer": answer, "sources": [source["source_id"]]})
+
+    monkeypatch.setattr(ai, "converse", converse)
+    status, result = ask_documents(question, [doc])
+    assert status == 200 and result["grounded"] is True
+    assert result["answer"] == answer
+    assert [source["page"] for source in result["citations"]] == [page]
+
+
+@pytest.mark.parametrize(("answer", "expected"), [
+    ('The maximum processing time is 5 business days. Quoted sentence: "Maximum processing time is 5 business days."', True),
+    ('The maximum processing time is 5 business days. Supporting sentence (original language): "Maximum processing time is 5 business days."', True),
+    ('Five working days. Source quote: “Maximum processing time is 5 business days.”', True),
+    ('5 business days. Quoted sentence: "Maximum processing time is five working days."', False),
+    ('6 business days. Quoted sentence: "Maximum processing time is 5 business days."', False),
+    ('5 business days. Quoted sentence: "Maximum processing time is 5 business days." No approval needed.', False),
+    ('5 calendar days. Quoted sentence: "Maximum processing time is 5 business days."', False),
+    ('5 business days. Eligibility waived: "Maximum processing time is 5 business days."', False),
+])
+def test_redundant_ocr_quote_must_repeat_the_same_fact_and_be_verbatim(ai, processed_scan, monkeypatch, answer, expected):
+    doc = processed_scan(FIXTURE_PAGES)
+    generate(monkeypatch, ai, answer, [2], structured=True)
+    status, result = ask_documents(MAXIMUM, [doc])
+    assert status == 200 and result["grounded"] is expected
+    if expected:
+        assert result["answer"] == answer.split(". ", 1)[0] + "."
+        assert result["answer_parts"][0]["text"] == result["answer"]
+        assert [source["page"] for source in result["citations"]] == [2]
+    else:
+        assert result["citations"] == []
+
+
+def test_redundant_quote_support_uses_the_source_duration_not_a_fixed_answer(ai, processed_scan, monkeypatch):
+    clause = "Maximum processing time is 12 calendar days."
+    doc = processed_scan([[EXCLUSION], [clause]])
+    answer = f'12 calendar days. Source excerpt: "{clause}"'
+    generate(monkeypatch, ai, answer, [2])
+    status, result = ask_documents(MAXIMUM, [doc])
+    assert status == 200 and result["grounded"] is True
+    assert result["answer"] == "12 calendar days."
+    assert [source["page"] for source in result["citations"]] == [2]

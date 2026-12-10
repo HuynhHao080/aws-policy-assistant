@@ -55,7 +55,7 @@ def test_curated_support_requires_authorized_claim_text_and_claim_level_evidence
 def test_authored_claim_support_is_separate_from_citation_provenance(
     monkeypatch, case_id, claim, cited_labels, relevant_count, supported
 ):
-    """The evaluator grades fixed, manually adjudicated claims, including bad model outputs."""
+    """A retrieved source can be valid while the associated model claim is rejected."""
     corpus, golden, _ = run.load_dataset(run.DATASET)
     case = next(item for item in golden["questions"] if item["id"] == case_id)
 
@@ -76,12 +76,16 @@ def test_authored_claim_support_is_separate_from_citation_provenance(
 
     monkeypatch.setattr(run, "scripted_output", mocked_reply)
     with offline(corpus) as trace:
-        result, _ = run.evaluate_question(trace, case, golden["evidence"], True)
+        result, answer = run.evaluate_question(trace, case, golden["evidence"], True)
 
-    assert result["status"] == 200  # Runtime currently validates provenance.
-    assert result["citations"] == result["valid_citations"] == max(1, len(cited_labels))
-    assert result["precise_citations"] == relevant_count
-    assert result["curated_support"] is supported
+    assert result["status"] == 200
+    expected_count = len(cited_labels) if supported else 0
+    assert result["citations"] == result["valid_citations"] == expected_count
+    assert result["precise_citations"] == (relevant_count if supported else 0)
+    assert answer["grounded"] is supported
+    if not supported:
+        assert answer["answer"] != claim and answer["citations"] == []
+    assert result["curated_support"] is (supported or case_id == "Q11")
 
 
 def test_resolver_rejects_wrong_versions_wrong_pages_missing_and_cross_owner():

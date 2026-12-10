@@ -47,7 +47,9 @@ def test_document_text_is_owner_only_and_reads_the_pinned_extraction(services):
     code, result = request(route)
     assert code == 200 and result["page"] == result["page_count"] == 1
     assert "Refund requests" in result["chunks"][0] and "Later object version" not in result["chunks"]
-    assert set(result) == {"doc_id", "title", "page", "page_count", "chunks", "truncated"}
+    assert set(result) == {"doc_id", "title", "page", "page_count", "chunks", "truncated", "extraction_version"}
+    assert result["extraction_version"] == item["extraction_version"]
+    assert request(route, params={"extraction_version": "different"})[0] == 404
     assert request(route, owner="bob", claims={"cognito:groups": ["administrators"]})[0] == 404
     assert request(route, params={"page": "2"})[0] == 400
     assert request(route, params={"page": "-1"})[0] == 400
@@ -59,7 +61,7 @@ def test_document_text_limits_large_pages_and_preserves_empty_pages(services):
     data = ready(services)
     doc_id = data["doc_id"]
     table, s3, *_ = services
-    key = f"documents/{doc_id}/extraction.json"
+    key = table.get_item(Key={"doc_id": doc_id})["Item"]["extraction_key"]
     extracted = {"pages": 2, "chunks": [{"page": 1, "text": "A" * 1400} for _ in range(16)]}
     version = s3.put_object(Bucket="test-policy-documents", Key=key, Body=json.dumps(extracted))["VersionId"]
     table.update_item(Key={"doc_id": doc_id}, UpdateExpression="SET extraction_version=:v", ExpressionAttributeValues={":v": version})
@@ -393,7 +395,8 @@ def test_admin_publication_indexes_separate_clauses_with_context(services, ai):
     assert code == 200
     item = app.table.get_item(Key={"policy_id": "SECTION-TEST"})["Item"]
     assert item["content"] == content and "search_chunks" not in item and "embedding_model" not in item
-    code, result = request("/ask", "POST", data={"question": "Đổi ý mở hộp?", "source_scope":"policies"})
+    ai.answer = {"answer": "Đổi ý yêu cầu chưa mở hộp.", "sources": ["S1"]}
+    code, result = request("/ask", "POST", data={"question": "Trích dẫn điều khoản đổi ý mở hộp", "source_scope":"policies"})
     assert code == 200 and "chưa mở hộp" in result["citations"][0]["excerpt"]
     assert request("/policies/SECTION-TEST")[1].get("search_chunks") is None
 
@@ -433,7 +436,8 @@ def test_ask_retrieves_policy_after_first_dynamodb_page(services, ai, monkeypatc
         ("C-REFUND", "Sapphire refund requests are accepted within seven days.", "published"),
     ):
         app.table.put_item(Item={"policy_id": policy_id, "title": policy_id, "content": text, "publication_state": state})
-    code, result = request("/ask", "POST", data={"question": "Sapphire refund?", "source_scope": "policies"})
+    ai.answer = {"answer": "Sapphire refund requests are accepted within seven days.", "sources": ["S1"]}
+    code, result = request("/ask", "POST", data={"question": "Quote sapphire refund", "source_scope": "policies"})
     assert code == 200 and result["citations"][0]["policy_id"] == "C-REFUND"
     sources = json.loads(ai.calls[0]["messages"][0]["content"][0]["text"])["source_data"]
     assert all("_section_text" not in source for source in sources)

@@ -1522,7 +1522,6 @@ class TestCognitoAuthorization:
         for method, path in (
             ("post", "/documents/upload-session"),
             ("post", "/documents/submit"),
-            ("post", "/documents/submit-versioned"),
             ("get", "/documents/{doc_id}/status"),
             ("get", "/documents/{doc_id}/download"),
         ):

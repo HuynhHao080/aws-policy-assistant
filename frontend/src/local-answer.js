@@ -33,38 +33,18 @@ function excerpts(content) {
   const passages = content.trim().split(/\n\s*\n|\n(?=\s*[-•]\s)/u);
   return passages.flatMap(passage => {
     const clean = passage.replace(/\s+/gu, ' ').trim();
-    if (clean.length <= 680) return clean ? [clean] : [];
-    const sentences = clean.match(/[^.!?]+(?:[.!?]+(?=\s|$)|$)|\S+/gu) || [clean];
-    const groups = [];
-    let current = '';
-    for (const sentence of sentences.map(value => value.trim())) {
-      if (current.length + sentence.length + 1 > 680 && current) {
-        groups.push(current);
-        current = '';
-      }
-      if (sentence.length > 680) {
-        // Preserve long clauses in overlapping excerpts, including the neighboring words.
-        let start = 0;
-        while (start < sentence.length) {
-          groups.push(sentence.slice(start, start + 680).trim());
-          if (start + 680 >= sentence.length) break;
-          start += 560;
-        }
-      } else {
-        current = current ? current + ' ' + sentence : sentence;
-      }
-    }
-    if (current) groups.push(current);
-    return groups;
+    return clean && clean.length < 1200 ? [clean] : [];
   });
 }
 
 function policyRecord(policy) {
   if (typeof policy?.policy_id !== 'string' || !idPattern.test(policy.policy_id) || typeof policy.content !== 'string') return null;
+  const version = policy.version_id || policy.current_version_id;
+  if (typeof version !== 'string' || !version) return null;
   return {
     title: policy.title || policy.policy_id,
     policy_id: policy.policy_id,
-    policy_version_id: policy.version_id || policy.current_version_id,
+    policy_version_id: version,
     source_checksum: policy.content_checksum,
     effective_from: policy.effective_from,
     effective_until: policy.effective_until,
@@ -96,14 +76,17 @@ async function readPolicies(api, payload) {
   return {sources:[...records.values()], partial:Boolean(cursor)};
 }
 
-async function readDocumentPage(api, id, page) {
+async function readDocumentPage(api, id, page, version) {
   try {
-    const data = await api('/documents/' + encodeURIComponent(id) + '/text?page=' + page);
+    const pinned = version ? '&extraction_version=' + encodeURIComponent(version) : '';
+    const data = await api('/documents/' + encodeURIComponent(id) + '/text?page=' + page + pinned);
     if (data.doc_id !== id || data.page !== page || !Number.isInteger(data.page_count)
       || data.page_count < page || data.page_count > 100 || !Array.isArray(data.chunks)
       || data.chunks.some(chunk => typeof chunk !== 'string')) {
       throw new Error('Dữ liệu PDF không hợp lệ.');
     }
+    if (typeof data.extraction_version !== 'string' || !data.extraction_version
+      || (version && data.extraction_version !== version)) return null;
     return data;
   } catch (error) {
     if (error.status === 404 || error.status === 409) return null;
@@ -127,12 +110,12 @@ async function readDocuments(api, payload, recentDocuments) {
     partial ||= batch.length < eligible.length;
     for (let offset = 0; offset < batch.length; offset += PDF_READ_CONCURRENCY) {
       const pages = await Promise.all(batch.slice(offset, offset + PDF_READ_CONCURRENCY)
-        .map(id => readDocumentPage(api, id, page)));
+        .map(id => readDocumentPage(api, id, page, first.get(id)?.extraction_version)));
       reads += pages.length;
       for (const data of pages) {
         if (!data) { partial = true; continue; }
         if (page === 1) first.set(data.doc_id, data);
-        partial ||= Boolean(data.truncated);
+        if (data.truncated || data.chunks.length > 1) { partial = true; continue; }
         sources.push(...data.chunks.map(text => ({
           title: data.title || 'PDF cá nhân',
           doc_id: data.doc_id,
@@ -185,7 +168,7 @@ export async function extractAnswer(api, payload, {recentDocuments = [], previou
   const citations = ranked.map(({source, excerpt}, index) => ({...source, excerpt, source_id:'S' + (index + 1), local_read:true, source_effective_on:payload.effective_on}));
   const partial = policyResult.partial || docResult.partial;
   return {
-    answer: citations.length ? citations[0].excerpt
+    answer: citations.length ? citations.map(citation => citation.excerpt).join('\n\n')
       : 'Chưa tìm thấy đoạn đủ liên quan. Thử nêu rõ điều khoản hoặc chọn tài liệu chứa thông tin cần tra cứu.',
     citations,
     grounded: Boolean(citations.length),

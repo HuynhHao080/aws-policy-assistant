@@ -160,7 +160,7 @@ def test_privileged_roles_do_not_bypass_document_ownership(services):
         ("GET", base + "/status", None), ("GET", base + "/download", None), ("GET", base + "/text", None),
         ("PATCH", base, {"title": "Unowned"}), ("DELETE", base, None),
         ("POST", "/documents/submit", {"doc_id": doc["doc_id"], "s3_key": doc["s3_key"]}),
-        ("POST", "/documents/submit-versioned", {
+        ("POST", "/documents/submit", {
             "doc_id": doc["doc_id"], "s3_key": doc["s3_key"],
             "expected_version_id": "opaque-version", "expected_sha256": "0" * 64,
         }),
@@ -172,8 +172,8 @@ def test_privileged_roles_do_not_bypass_document_ownership(services):
 
 
 def test_version_bound_submit_requires_id_token():
-    path = "/documents/submit-versioned"
-    assert route_rule("POST", path) == route_rule("POST", "/documents/submit")
+    path = "/documents/submit"
+    assert route_rule("POST", "/documents/submit-versioned") is None
     assert app.lambda_handler(event(path, "POST", user=None), None)["statusCode"] == 401
     invalid = event(path, "POST")
     invalid["requestContext"]["authorizer"]["jwt"]["claims"]["token_use"] = "access"

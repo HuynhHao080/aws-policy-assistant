@@ -15,14 +15,17 @@ from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 
 try:
+    from . import output_reconciliation as outputs
     from .ingestion import CLAIM, release_claim
     from .service import MAX_BYTES, Problem, now
 except ImportError:
+    import output_reconciliation as outputs
     from ingestion import CLAIM, release_claim
     from service import MAX_BYTES, Problem, now
 
 log = logging.getLogger(__name__)
 MAX_ATTEMPTS = 3
+MAX_REDELIVERY_WAIT = timedelta(hours=1)
 
 
 def extract(raw):
@@ -123,13 +126,17 @@ def dispatch(service, event):
                 continue
             new = {k: decode(v) for k, v in record["dynamodb"].get("NewImage", {}).items()}
             old = {k: decode(v) for k, v in record["dynamodb"].get("OldImage", {}).items()}
-            if new.get("status") not in ("pending", "ocr_pending", "deleting") or not new.get("dispatch_id") or old.get("dispatch_id") == new["dispatch_id"]:
+            legacy_reissued = new.get("legacy_retry_reissued") and not old.get("legacy_retry_reissued")
+            if (new.get("status") not in ("pending", "ocr_pending", "deleting", outputs.STATE) or not new.get("dispatch_id")
+                    or (old.get("dispatch_id") == new["dispatch_id"] and not legacy_reissued)):
                 continue
             import os
             queue = os.environ.get("DOCUMENT_QUEUE_URL")
             if not queue:
                 raise RuntimeError("Queue not configured")
             message = {"doc_id": new["doc_id"], "dispatch_id": new["dispatch_id"]}
+            if new["status"] == outputs.STATE:
+                message["cleanup"] = True
             service.client("sqs").send_message(QueueUrl=queue, MessageBody=json.dumps(message), DelaySeconds=60 if new.get("record_type") == "account_deletion" else 0)
         except Exception:
             log.error("document_dispatch_failed")
@@ -141,9 +148,11 @@ def dispatch(service, event):
 
 def purge_files(service, doc_id):
     s3 = service.client("s3")
+    doc = service.docs.get_item(Key={"doc_id": doc_id}, ConsistentRead=True).get("Item", {})
+    protected = outputs.protected_keys(doc)
     for prefix in (f"quarantine/{doc_id}/", f"uploads/{doc_id}/", f"documents/{doc_id}/"):
         for page in s3.get_paginator("list_object_versions").paginate(Bucket=service.bucket, Prefix=prefix):
-            objects = [{"Key": entry["Key"], "VersionId": entry["VersionId"]} for field in ("Versions", "DeleteMarkers") for entry in page.get(field, [])]
+            objects = [{"Key": entry["Key"], "VersionId": entry["VersionId"]} for field in ("Versions", "DeleteMarkers") for entry in page.get(field, []) if entry["Key"] not in protected]
             for start in range(0, len(objects), 1000):
                 result = s3.delete_objects(Bucket=service.bucket, Delete={"Objects": objects[start:start + 1000], "Quiet": True})
                 if result.get("Errors"):
@@ -171,30 +180,94 @@ def discard_uncommitted_outputs(service, doc_id, versions):
     return status
 
 
-def process(service, doc_id, dispatch_id=None):
+def fail_exhausted_delivery(service, doc, clock):
+    values = {":failed": "failed", ":error": "processing_retry_limit", ":now": now(),
+              ":pending": "pending", ":processing": "processing", ":clock": clock, ":max": MAX_ATTEMPTS}
+    dispatch = doc.get("dispatch_id")
+    condition = "attribute_not_exists(dispatch_id)"
+    if dispatch is not None:
+        condition = "dispatch_id=:dispatch"
+        values[":dispatch"] = dispatch
+    condition += (" AND attempts>=:max AND (#s=:pending OR (#s=:processing AND "
+                  "(attribute_not_exists(lease_until) OR lease_until<=:clock)))")
+    try:
+        service.docs.update_item(
+            Key={"doc_id": doc["doc_id"]},
+            UpdateExpression="SET #s=:failed, updated_at=:now, error_code=:error REMOVE lease_until, job_id",
+            ConditionExpression=condition,
+            ExpressionAttributeNames={"#s": "status"},
+            ExpressionAttributeValues=values,
+        )
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
+            raise
+        current = service.docs.get_item(Key={"doc_id": doc["doc_id"]}, ConsistentRead=True).get("Item", {})
+        if not (current.get("dispatch_id") == dispatch and current.get("status") == "failed"
+                and current.get("error_code") == "processing_retry_limit"):
+            return
+    raise RuntimeError("Document processing attempts exhausted")
+
+
+def process(service, doc_id, dispatch_id=None, message_id=None, *, cleanup=False):
     doc = service.docs.get_item(Key={"doc_id": doc_id}, ConsistentRead=True).get("Item")
     if not doc:
         raise ValueError("Document does not exist")
+    if cleanup:
+        if doc.get("status") == outputs.STATE:
+            outputs.reconcile(service, doc, dispatch_id)
+        return
+    if doc.get("status") == outputs.STATE:
+        return
     if doc.get("status") == "deleted" and doc.get("record_type") != "account_deletion":
         # A stale work delivery can be retrying cleanup after a late or ambiguous S3 PUT.
         if dispatch_id is None or doc.get("dispatch_id") != dispatch_id:
             purge_files(service, doc_id)
         return
-    if dispatch_id is not None and doc.get("dispatch_id") != dispatch_id:
-        return
-    if doc.get("status") == "failed" and doc.get("error_code") == "processing_retry_limit":
-        # Fail this delivery for SQS redrive without re-running the exhausted job.
-        raise RuntimeError("Document processing attempts exhausted")
-    if doc.get("status") not in ("pending", "ocr_pending", "processing", "deleting"):
-        return
     if doc.get("record_type") == "account_deletion":
-        delete_account(service, doc)
+        if doc.get("status") == "deleting":
+            resume_account_deletion(service, doc)
+        return
+    if dispatch_id is not None and doc.get("dispatch_id") != dispatch_id:
+        if doc.get("status") == "deleting" and doc.get("record_type") != "account_deletion":
+            # Keep an ambiguous PUT's owning delivery alive until it can sweep the tombstone.
+            purge_files(service, doc_id)
+            if message_id is not None and doc.get("ambiguous_cleanup_message_id") == message_id:
+                raise RuntimeError("Document deletion has not yet committed")
+        return
+    exhausted = doc.get("status") == "failed" and doc.get("error_code") == "processing_retry_limit"
+    if not exhausted and doc.get("status") not in ("pending", "ocr_pending", "processing", "deleting"):
         return
     if doc["status"] == "deleting":
         purge_files(service, doc_id)
         release_claim(service, doc)
         try:
-            service.docs.update_item(Key={"doc_id": doc_id}, UpdateExpression="SET #s=:deleted, updated_at=:now, expires_at=:ttl REMOVE s3_key, s3_version, source_key, source_version, extraction_key, extraction_version, filename, title, error_code, ingestion_key, content_sha256, duplicate_of, keep_separate", ConditionExpression="#s=:deleting", ExpressionAttributeNames={"#s": "status"}, ExpressionAttributeValues={":deleted": "deleted", ":deleting": "deleting", ":now": now(), ":ttl": int(time.time()) + 30 * 86400})
+            scrub = ("s3_key, s3_version, source_key, source_version, extraction_key, extraction_version, filename, "
+                     "title, error_code, ingestion_key, content_sha256, duplicate_of, keep_separate, textract_job_id, "
+                     "ocr_started_at, job_id, lease_until, delivery_message_id, ambiguous_cleanup_message_id, "
+                     "retry_wait_started_at, legacy_retry_reissued")
+            condition = "#s=:deleting AND owner_id=:owner"
+            values = {":deleting": "deleting", ":owner": doc["owner_id"], ":now": now()}
+            legacy = outputs.legacy_intents(doc)
+            if doc.get("output_intents") or legacy:
+                # Keep only opaque output identities and scheduling data. The GSI excludes owner-free rows
+                # from document listings and the tombstone is ineligible for DynamoDB TTL.
+                update = ("SET #s=:cleanup, record_type=:cleanup, updated_at=:now, "
+                          "storage_cleanup_group=:group")
+                values.update({":cleanup": outputs.STATE, ":group": outputs.cleanup_group(doc["owner_id"])})
+                if legacy:
+                    update += ", output_intents=:legacy"
+                    values[":legacy"] = legacy
+                scrub += ", dispatch_id"
+                scrub += (", expires_at, owner_id, created_at, submitted_at, page_count, chunk_count, size_bytes, "
+                          "attempts, require_version, submit_expires_at")
+            else:
+                update = "SET #s=:deleted, updated_at=:now, expires_at=:ttl"
+                values.update({":deleted": "deleted", ":ttl": int(time.time()) + 30 * 86400})
+                scrub += ", output_intents"
+            service.docs.update_item(
+                Key={"doc_id": doc_id}, UpdateExpression=update + " REMOVE " + scrub,
+                ConditionExpression=condition, ExpressionAttributeNames={"#s": "status"}, ExpressionAttributeValues=values,
+            )
         except ClientError as exc:
             if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
                 raise
@@ -203,23 +276,64 @@ def process(service, doc_id, dispatch_id=None):
     if account.get("state") == "deleting":
         # The account deletion job owns this cleanup.
         return
+    previous_delivery = doc.get("delivery_message_id")
+    if message_id is not None and previous_delivery is not None and previous_delivery != message_id:
+        return  # A second physical message from a stream replay is not the failing SQS delivery.
+    if exhausted:
+        # Preserve the failure signal for native SQS redrive without running the job again.
+        raise RuntimeError("Document processing attempts exhausted")
     job = uuid4().hex
     clock = int(time.time())
+    if int(doc.get("attempts", 0)) >= MAX_ATTEMPTS and (
+        doc["status"] == "pending"
+        or (doc["status"] == "processing" and doc.get("lease_until", 0) <= clock)
+    ):
+        fail_exhausted_delivery(service, doc, clock)
+        return
     try:
         condition = "(#s=:pending OR #s=:ocr OR (#s=:processing AND (attribute_not_exists(lease_until) OR lease_until<=:clock))) AND (attribute_not_exists(attempts) OR attempts<:max)"
         values = {":processing": "processing", ":pending": "pending", ":ocr": "ocr_pending",
-                  ":lease": clock + 150, ":clock": clock, ":job": job, ":now": now(), ":one": 1, ":max": MAX_ATTEMPTS}
+                  ":lease": clock + 150, ":clock": clock, ":job": job, ":now": now(), ":one": 1,
+                  ":max": MAX_ATTEMPTS, ":empty": outputs.legacy_intents(doc)}
         if dispatch_id is not None:
             condition += " AND dispatch_id=:dispatch"
             values[":dispatch"] = dispatch_id
+        if "output_intents" not in doc:
+            # An old Worker may begin a PUT after our read but before this first map initialization.
+            if "attempts" in doc:
+                condition += " AND (attribute_exists(output_intents) OR attempts=:previous_attempts)"
+                values[":previous_attempts"] = doc["attempts"]
+            else:
+                condition += " AND (attribute_exists(output_intents) OR attribute_not_exists(attempts))"
+        update = ("SET #s=:processing, lease_until=:lease, job_id=:job, updated_at=:now, "
+                  "output_intents=if_not_exists(output_intents,:empty)")
+        if message_id is not None:
+            condition += " AND (attribute_not_exists(delivery_message_id) OR delivery_message_id=:delivery)"
+            values[":delivery"] = message_id
+            update += ", delivery_message_id=:delivery"
         doc = service.docs.update_item(Key={"doc_id": doc_id},
-                                       UpdateExpression="SET #s=:processing, lease_until=:lease, job_id=:job, updated_at=:now ADD attempts :one",
+                                       UpdateExpression=update + " REMOVE retry_wait_started_at ADD attempts :one",
                                        ConditionExpression=condition, ExpressionAttributeNames={"#s": "status"},
                                        ExpressionAttributeValues=values, ReturnValues="ALL_NEW")["Attributes"]
     except ClientError as exc:
-        if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
-            return
-        raise
+        if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
+            raise
+        current = service.docs.get_item(Key={"doc_id": doc_id}, ConsistentRead=True).get("Item", {})
+        if current.get("dispatch_id") == doc.get("dispatch_id"):
+            if ("output_intents" not in doc and "output_intents" not in current
+                    and current.get("status") in ("pending", "processing", "ocr_pending")
+                    and current.get("attempts") != doc.get("attempts")):
+                raise RuntimeError("Retry with a fresh legacy processing snapshot") from None
+            previous_delivery = current.get("delivery_message_id")
+            if (current.get("status") == "failed" and previous_delivery in (None, message_id)
+                    and current.get("error_code") == "processing_retry_limit"):
+                raise RuntimeError("Document processing attempts exhausted") from None
+            waiting_for_retry = current.get("status") == "pending"
+            has_lease = current.get("status") == "processing" and current.get("lease_until", 0) > clock
+            if message_id is not None and previous_delivery == message_id and (waiting_for_retry or has_lease):
+                # A concurrent delivery of the owning message must stay available if its worker fails.
+                raise RuntimeError("Document delivery already holds an active lease") from None
+        return
     versions = []
     put_pending = False
     try:
@@ -238,7 +352,7 @@ def process(service, doc_id, dispatch_id=None):
         if doc.get("textract_job_id"):
             parsed = ocr_result(service, doc["textract_job_id"])
             if parsed is None:
-                service.docs.update_item(Key={"doc_id": doc_id}, UpdateExpression="SET #s=:ocr, updated_at=:now, attempts=:zero REMOVE lease_until, job_id, dispatch_id", ConditionExpression="job_id=:job", ExpressionAttributeNames={"#s": "status"}, ExpressionAttributeValues={":ocr": "ocr_pending", ":now": now(), ":zero": 0, ":job": job})
+                service.docs.update_item(Key={"doc_id": doc_id}, UpdateExpression="SET #s=:ocr, updated_at=:now, attempts=:zero REMOVE lease_until, job_id, dispatch_id, delivery_message_id, legacy_retry_reissued", ConditionExpression="job_id=:job", ExpressionAttributeNames={"#s": "status"}, ExpressionAttributeValues={":ocr": "ocr_pending", ":now": now(), ":zero": 0, ":job": job})
                 return
         else:
             parsed = parse_document(service, doc, raw)
@@ -251,35 +365,65 @@ def process(service, doc_id, dispatch_id=None):
                     return
                 token = hashlib.sha256((doc_id + doc["s3_version"]).encode()).hexdigest()
                 started = service.client("textract").start_document_text_detection(DocumentLocation={"S3Object": {"Bucket": service.bucket, "Name": doc["s3_key"], "Version": doc["s3_version"]}}, ClientRequestToken=token)
-                service.docs.update_item(Key={"doc_id": doc_id}, UpdateExpression="SET #s=:ocr, updated_at=:now, textract_job_id=:tid, ocr_started_at=:now, attempts=:zero REMOVE lease_until, job_id, dispatch_id", ConditionExpression="job_id=:job", ExpressionAttributeNames={"#s": "status"}, ExpressionAttributeValues={":ocr": "ocr_pending", ":now": now(), ":tid": started["JobId"], ":zero": 0, ":job": job})
+                service.docs.update_item(Key={"doc_id": doc_id}, UpdateExpression="SET #s=:ocr, updated_at=:now, textract_job_id=:tid, ocr_started_at=:now, attempts=:zero REMOVE lease_until, job_id, dispatch_id, delivery_message_id, legacy_retry_reissued", ConditionExpression="job_id=:job", ExpressionAttributeNames={"#s": "status"}, ExpressionAttributeValues={":ocr": "ocr_pending", ":now": now(), ":tid": started["JobId"], ":zero": 0, ":job": job})
                 return
         if not owns_processing_lease(service, doc_id, job):
             return
         # Seal the selected version. The conditional commit below still fences races between services.
-        source_key = f"documents/{doc_id}/source.pdf"
         put_pending = True
-        sealed = s3.put_object(Bucket=service.bucket, Key=source_key, Body=raw, ContentType="application/pdf", ServerSideEncryption="AES256")
+        source_key, source_version = outputs.put(service, doc, job, "source", raw, "application/pdf")
         put_pending = False
-        versions.append((source_key, sealed.get("VersionId")))
-        extraction_key = f"documents/{doc_id}/extraction.json"
+        versions.append((source_key, source_version))
         put_pending = True
-        extracted = s3.put_object(Bucket=service.bucket, Key=extraction_key, Body=json.dumps(parsed, ensure_ascii=False).encode(), ContentType="application/json", ServerSideEncryption="AES256")
+        extraction_key, extraction_version = outputs.put(
+            service, doc, job, "extraction", json.dumps(parsed, ensure_ascii=False).encode(), "application/json",
+        )
         put_pending = False
-        versions.append((extraction_key, extracted.get("VersionId")))
-        if not sealed.get("VersionId") or not extracted.get("VersionId"):
-            raise RuntimeError("Bucket versioning is required")
-        service.docs.update_item(Key={"doc_id": doc_id}, UpdateExpression="SET #s=:processed, updated_at=:now, source_key=:source, source_version=:sv, extraction_key=:extraction, extraction_version=:ev, page_count=:pages, chunk_count=:chunks REMOVE lease_until, job_id, error_code", ConditionExpression="#s=:processing AND job_id=:job", ExpressionAttributeNames={"#s": "status"}, ExpressionAttributeValues={":processed": "processed", ":processing": "processing", ":job": job, ":now": now(), ":source": source_key, ":sv": sealed["VersionId"], ":extraction": extraction_key, ":ev": extracted["VersionId"], ":pages": parsed["pages"], ":chunks": len(parsed["chunks"])})
+        versions.append((extraction_key, extraction_version))
+        service.docs.update_item(
+            Key={"doc_id": doc_id},
+            UpdateExpression=("SET #s=:processed, updated_at=:now, source_key=:source, source_version=:sv, "
+                              "extraction_key=:extraction, extraction_version=:ev, page_count=:pages, chunk_count=:chunks "
+                              "REMOVE lease_until, job_id, error_code, output_intents.#source, output_intents.#extract"),
+            ConditionExpression="#s=:processing AND job_id=:job AND owner_id=:owner AND lease_until>:clock",
+            ExpressionAttributeNames={"#s": "status", "#source": f"{job}_source", "#extract": f"{job}_extraction"},
+            ExpressionAttributeValues={":processed": "processed", ":processing": "processing", ":job": job,
+                                       ":owner": doc["owner_id"], ":clock": int(time.time()),
+                                       ":now": now(), ":source": source_key, ":sv": source_version, ":extraction": extraction_key,
+                                       ":ev": extraction_version, ":pages": parsed["pages"], ":chunks": len(parsed["chunks"])},
+        )
     except Exception as exc:
         terminal = isinstance(exc, Problem) or int(doc["attempts"]) >= MAX_ATTEMPTS
         code = exc.message if isinstance(exc, Problem) else ("processing_retry_limit" if terminal else "processing_temporarily_unavailable")
+        update = "SET #s=:state, updated_at=:now, error_code=:error"
+        values = {":state": "failed" if terminal else "pending", ":now": now(), ":error": code, ":job": job}
+        if put_pending and message_id is not None:
+            update += ", ambiguous_cleanup_message_id=:delivery"
+            values[":delivery"] = message_id
         try:
-            service.docs.update_item(Key={"doc_id": doc_id}, UpdateExpression="SET #s=:state, updated_at=:now, error_code=:error REMOVE lease_until, job_id", ConditionExpression="job_id=:job", ExpressionAttributeNames={"#s": "status"}, ExpressionAttributeValues={":state": "failed" if terminal else "pending", ":now": now(), ":error": code, ":job": job})
+            service.docs.update_item(
+                Key={"doc_id": doc_id}, UpdateExpression=update + " REMOVE lease_until, job_id",
+                ConditionExpression="job_id=:job", ExpressionAttributeNames={"#s": "status"},
+                ExpressionAttributeValues=values,
+            )
         except ClientError as update_error:
             if update_error.response["Error"]["Code"] == "ConditionalCheckFailedException":
                 if versions or put_pending:
                     status = discard_uncommitted_outputs(service, doc_id, versions)
-                    if put_pending and status in ("deleting", "deleted"):
+                    if put_pending and status in ("deleting", "deleted", outputs.STATE):
                         # A PUT without a receipt can complete after the delete worker's sweep.
+                        if message_id is not None:
+                            try:
+                                service.docs.update_item(
+                                    Key={"doc_id": doc_id},
+                                    UpdateExpression="SET ambiguous_cleanup_message_id=:delivery",
+                                    ConditionExpression="#s IN (:deleting,:deleted)",
+                                    ExpressionAttributeNames={"#s": "status"},
+                                    ExpressionAttributeValues={":delivery": message_id, ":deleting": "deleting", ":deleted": "deleted"},
+                                )
+                            except ClientError as cleanup_error:
+                                if cleanup_error.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                                    raise
                         raise exc from None
                 return
             raise
@@ -297,10 +441,10 @@ def batch(service, event):
             dispatch_id = data.get("dispatch_id")
             if dispatch_id is not None and (not isinstance(dispatch_id, str) or not dispatch_id):
                 raise ValueError("Invalid dispatch")
-            if dispatch_id is None:
-                process(service, data["doc_id"])
-            else:
-                process(service, data["doc_id"], dispatch_id)
+            cleanup = data.get("cleanup", False)
+            if type(cleanup) is not bool or (cleanup and dispatch_id is None):
+                raise ValueError("Invalid output cleanup delivery")
+            process(service, data["doc_id"], dispatch_id, record.get("messageId"), cleanup=cleanup)
         except Exception:
             log.error("document_worker_failed")
             if not record.get("messageId"):
@@ -309,28 +453,99 @@ def batch(service, event):
     return {"batchItemFailures": failures}
 
 
+def resume_account_deletion(service, job):
+    """A delayed delivery may resume the current account job under its own lease."""
+    claim = uuid4().hex
+    clock = int(time.time())
+    try:
+        current = service.docs.update_item(
+            Key={"doc_id": job["doc_id"]}, UpdateExpression="SET account_claim=:claim, account_lease_until=:lease",
+            ConditionExpression=("#s=:deleting AND owner_id=:owner AND record_type=:account_job "
+                                 "AND (attribute_not_exists(account_lease_until) OR account_lease_until<=:clock)"),
+            ExpressionAttributeNames={"#s": "status"}, ExpressionAttributeValues={
+                ":deleting": "deleting", ":owner": job["owner_id"], ":account_job": "account_deletion",
+                ":claim": claim, ":lease": clock + outputs.LEASE_SECONDS, ":clock": clock,
+            }, ReturnValues="ALL_NEW",
+        )["Attributes"]
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
+            raise
+        return
+    try:
+        delete_account(service, current)
+    finally:
+        try:
+            service.docs.update_item(
+                Key={"doc_id": job["doc_id"]}, UpdateExpression="REMOVE account_claim, account_lease_until",
+                ConditionExpression="account_claim=:claim",
+                ExpressionAttributeValues={":claim": claim},
+            )
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                raise
+
+
+def account_checkpoint(service, job, expression, values):
+    service.docs.update_item(
+        Key={"doc_id": job["doc_id"]}, UpdateExpression=expression,
+        ConditionExpression=("#s=:deleting AND owner_id=:owner AND record_type=:account_job "
+                             "AND account_claim=:claim AND account_lease_until>:clock"),
+        ExpressionAttributeNames={"#s": "status"},
+        ExpressionAttributeValues={":deleting": "deleting", ":owner": job["owner_id"],
+                                   ":account_job": "account_deletion", ":claim": job["account_claim"],
+                                   ":clock": int(time.time()), **values},
+    )
+
+
+def verify_account_erasure(service, job):
+    """Account credentials are revoked. Only terminal storage evidence closes the job."""
+    args = {"ConsistentRead": True, "Limit": 100,
+            "FilterExpression": Attr("status").eq(outputs.STATE)
+            & Attr("storage_cleanup_group").eq(outputs.cleanup_group(job["owner_id"]))}
+    if pointer := job.get("account_verify_cursor"):
+        args["ExclusiveStartKey"] = pointer
+    result = service.docs.scan(**args)
+    if result.get("Items"):
+        account_checkpoint(service, job, "SET updated_at=:at REMOVE account_verify_cursor", {":at": now()})
+    elif pointer := result.get("LastEvaluatedKey"):
+        account_checkpoint(service, job, "SET updated_at=:at, account_verify_cursor=:pointer, dispatch_id=:next",
+                           {":at": now(), ":pointer": pointer, ":next": uuid4().hex})
+    else:
+        account_checkpoint(service, job, ("SET #s=:deleted, updated_at=:at, expires_at=:ttl "
+                                          "REMOVE account_verify_cursor, identity_deleted"),
+                           {":deleted": "deleted", ":at": now(), ":ttl": int(time.time()) + 30 * 86400})
+
+
 def delete_account(service, job):
-    """Keep access blocked until every private record and object version is purged."""
+    if job.get("identity_deleted"):
+        verify_account_erasure(service, job)
+        return
     if not os.environ.get("USER_POOL_ID"):
         raise RuntimeError("User pool not configured")
     owner = job["owner_id"]
-    args = {"ConsistentRead": True, "FilterExpression": Attr("owner_id").eq(owner), "Limit": 100}
-    evaluated = 0
-    while True:
-        result = service.docs.scan(**args)
-        evaluated += result.get("ScannedCount", 0)
-        if evaluated > 10000:
-            raise RuntimeError("Account purge requires operator assistance above 10000 metadata records")
-        for doc in result.get("Items", []):
-            if doc["doc_id"] == job["doc_id"] or doc.get("status") == "deleted" or doc.get("record_type") == CLAIM:
-                continue
-            if doc.get("status") == "processing" and int(doc.get("lease_until", 0)) > int(time.time()):
-                raise RuntimeError("Wait for the document worker lease to expire")
-            service.docs.update_item(Key={"doc_id": doc["doc_id"]}, UpdateExpression="SET #s=:deleting REMOVE lease_until, job_id, dispatch_id", ConditionExpression="owner_id=:owner AND (#s<>:processing OR attribute_not_exists(lease_until) OR lease_until<=:clock)", ExpressionAttributeNames={"#s": "status"}, ExpressionAttributeValues={":owner": owner, ":deleting": "deleting", ":processing": "processing", ":clock": int(time.time())})
-            process(service, doc["doc_id"])
-        if not result.get("LastEvaluatedKey"):
-            break
-        args["ExclusiveStartKey"] = result["LastEvaluatedKey"]
+    args = {"ConsistentRead": True, "FilterExpression": Attr("owner_id").eq(owner), "Limit": 25}
+    if pointer := job.get("account_delete_cursor"):
+        args["ExclusiveStartKey"] = pointer
+    result = service.docs.scan(**args)
+    for doc in result.get("Items", []):
+        if doc["doc_id"] == job["doc_id"] or doc.get("status") == "deleted" or doc.get("record_type") == CLAIM:
+            continue
+        if doc.get("status") == "processing" and int(doc.get("lease_until", 0)) > int(time.time()):
+            raise RuntimeError("Wait for the document worker lease to expire")
+        service.docs.update_item(
+            Key={"doc_id": doc["doc_id"]}, UpdateExpression="SET #s=:deleting REMOVE lease_until, job_id, dispatch_id, delivery_message_id",
+            ConditionExpression=("owner_id=:owner AND #s<>:deleted AND "
+                                 "(#s<>:processing OR attribute_not_exists(lease_until) OR lease_until<=:clock)"),
+            ExpressionAttributeNames={"#s": "status"}, ExpressionAttributeValues={
+                ":owner": owner, ":deleting": "deleting", ":deleted": "deleted",
+                ":processing": "processing", ":clock": int(time.time()),
+            },
+        )
+        process(service, doc["doc_id"])
+    if pointer := result.get("LastEvaluatedKey"):
+        account_checkpoint(service, job, "SET updated_at=:at, account_delete_cursor=:pointer, dispatch_id=:next",
+                           {":at": now(), ":pointer": pointer, ":next": uuid4().hex})
+        return
     history = service.table("HISTORY_TABLE_NAME")
     args = {"KeyConditionExpression": Key("owner_id").eq(owner), "ConsistentRead": True}
     while True:
@@ -357,12 +572,17 @@ def delete_account(service, job):
     except ClientError as exc:
         if exc.response["Error"]["Code"] != "UserNotFoundException":
             raise
-    service.docs.update_item(Key={"doc_id": job["doc_id"]}, UpdateExpression="SET #s=:deleted, updated_at=:now, expires_at=:ttl REMOVE username", ExpressionAttributeNames={"#s": "status"}, ExpressionAttributeValues={":deleted": "deleted", ":now": now(), ":ttl": int(time.time()) + 30 * 86400})
+    account_checkpoint(service, job, ("SET updated_at=:at, identity_deleted=:yes "
+                                      "REMOVE username, account_delete_cursor, expires_at"),
+                       {":at": now(), ":yes": True})
+    verify_account_erasure(service, job)
 
 
 def recover(service, event):
     """Scheduled backstop for stream failures, queue failures and Lambda timeouts."""
-    threshold = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+    current_time = datetime.now(timezone.utc)
+    threshold = (current_time - timedelta(minutes=10)).isoformat()
+    redelivery_cutoff = (current_time - MAX_REDELIVERY_WAIT).isoformat()
     clock = int(time.time())
     updated = 0
     for status in ("pending", "processing", "ocr_pending", "deleting"):
@@ -370,12 +590,49 @@ def recover(service, event):
         result = service.docs.query(IndexName="StatusUpdatedAt", KeyConditionExpression=Key("status").eq(status) & Key("updated_at").lt(cutoff), Limit=100)
         for doc in result.get("Items", []):
             ocr_expired = status == "ocr_pending" and doc.get("ocr_started_at", now()) < (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
-            failed = ocr_expired or (status not in ("deleting", "ocr_pending") and int(doc.get("attempts", 0)) >= MAX_ATTEMPTS)
+            dispatch = doc.get("dispatch_id")
+            attempts = int(doc.get("attempts", 0))
+            reuse_dispatch = bool(dispatch and status in ("processing", "pending") and attempts > 0)
+            waiting_since = doc.get("retry_wait_started_at", doc["updated_at"])
+            redelivery_expired = reuse_dispatch and waiting_since < redelivery_cutoff
+            legacy_reissue = (redelivery_expired and attempts < MAX_ATTEMPTS and not doc.get("delivery_message_id")
+                              and not doc.get("legacy_retry_reissued"))
+            failed = (ocr_expired or (redelivery_expired and not legacy_reissue)
+                      or (status not in ("deleting", "ocr_pending") and attempts >= MAX_ATTEMPTS))
             next_state = "failed" if failed else (status if status in ("deleting", "ocr_pending") else "pending")
             try:
-                service.docs.update_item(Key={"doc_id": doc["doc_id"]}, UpdateExpression="SET #s=:next, updated_at=:now, dispatch_id=:dispatch, error_code=:error REMOVE lease_until, job_id", ConditionExpression="#s=:previous AND updated_at=:old AND (#s<>:processing OR attribute_not_exists(lease_until) OR lease_until<=:clock)", ExpressionAttributeNames={"#s": "status"}, ExpressionAttributeValues={":next": next_state, ":now": now(), ":dispatch": uuid4().hex, ":error": "processing_retry_limit" if failed else "recovering_stalled_job", ":previous": status, ":old": doc["updated_at"], ":processing": "processing", ":clock": clock})
+                # An attempted delivery already reached SQS. Keep its generation so native redrive
+                # can count the original message, even when Recovery observes a hard timeout first.
+                condition = ("#s=:previous AND updated_at=:old AND "
+                             "(#s<>:processing OR attribute_not_exists(lease_until) OR lease_until<=:clock) "
+                             "AND (attribute_not_exists(account_lease_until) OR account_lease_until<=:clock)")
+                values = {":next": next_state, ":now": now(), ":dispatch": dispatch if reuse_dispatch else uuid4().hex,
+                          ":error": "processing_retry_limit" if failed else "recovering_stalled_job",
+                          ":previous": status, ":old": doc["updated_at"], ":processing": "processing", ":clock": clock}
+                if dispatch is None:
+                    condition += " AND attribute_not_exists(dispatch_id)"
+                else:
+                    condition += " AND dispatch_id=:old_dispatch"
+                    values[":old_dispatch"] = dispatch
+                update = "SET #s=:next, updated_at=:now, dispatch_id=:dispatch, error_code=:error"
+                remove = " REMOVE lease_until, job_id, retry_wait_started_at"
+                if reuse_dispatch and not failed:
+                    update += ", retry_wait_started_at=:waiting"
+                    values[":waiting"] = waiting_since
+                    remove = " REMOVE lease_until, job_id"
+                    if legacy_reissue:
+                        update += ", legacy_retry_reissued=:reissued"
+                        values[":reissued"] = True
+                        values[":waiting"] = values[":now"]
+                service.docs.update_item(
+                    Key={"doc_id": doc["doc_id"]},
+                    UpdateExpression=update + remove,
+                    ConditionExpression=condition,
+                    ExpressionAttributeNames={"#s": "status"},
+                    ExpressionAttributeValues=values,
+                )
                 updated += 1
             except ClientError as exc:
                 if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
                     raise
-    return {"recovered": updated}
+    return {"recovered": updated + outputs.recover(service)}

@@ -226,10 +226,9 @@ def existing_submission(service, doc, owner, expected=None):
     return None
 
 
-def submit(service, owner, data, *, versioned=False):
+def submit(service, owner, data):
     doc_id = text(data.get("doc_id"), "doc_id", 100)
     key = text(data.get("s3_key"), "s3_key", 250)
-    expected = expected_fingerprint(data) if versioned else None
     fingerprint = None
     for attempt in range(MAX_COMMIT_ATTEMPTS + 1):
         doc = read(service, doc_id)
@@ -237,8 +236,11 @@ def submit(service, owner, data, *, versioned=False):
             raise Problem(404, "Document not found")
         if key != doc.get("s3_key"):
             raise Problem(400, "s3_key must match the upload session")
-        if versioned != (doc.get("require_version") is True):
-            raise Problem(409, "Use the submit endpoint selected by the upload session")
+        versioned = doc.get("require_version") is True
+        supplied = "expected_version_id" in data or "expected_sha256" in data
+        if versioned != supplied:
+            raise Problem(409, "The submit fingerprint must match the upload session mode")
+        expected = expected_fingerprint(data) if versioned else None
         previous = existing_submission(service, doc, owner, expected)
         if previous:
             return previous
