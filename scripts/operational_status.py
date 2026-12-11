@@ -1,13 +1,53 @@
 """Read readiness metadata only; never query customer PDF/support contents."""
 import argparse
 import json
+import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
 REGION = "ap-southeast-1"
 
 
+EMAIL_ENV = "POLICYOS_SELECTED_ADMIN_EMAIL"
+_LOCAL_PART = re.compile(r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*")
+_DOMAIN_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+def _email_filter(email):
+    if not email:
+        return None
+    local, separator, domain = email.partition("@")
+    labels = domain.split(".")
+    if (len(email) > 254 or len(local) > 64 or not separator
+            or not _LOCAL_PART.fullmatch(local) or len(labels) < 2
+            or not all(_DOMAIN_LABEL.fullmatch(label) for label in labels)):
+        raise ValueError(f"{EMAIL_ENV} must be a valid ASCII mailbox address.")
+    return "email = " + json.dumps(email)
+
+
+def _selected_admin_status(call, user_pool_id, email_filter):
+    if email_filter is None:
+        return "not_checked", None
+    try:
+        result = call("cognito-idp", "list_users", UserPoolId=user_pool_id, Filter=email_filter, Limit=2)
+        users = result["Users"]
+        if result.get("PaginationToken") or len(users) > 1:
+            return "indeterminate", None
+        if not users:
+            return "not_registered", False
+        user = users[0]
+        attributes = {item["Name"]: item["Value"] for item in user["Attributes"]}
+        verified = user["UserStatus"] == "CONFIRMED" and attributes.get("email_verified") == "true"
+        groups = call("cognito-idp", "admin_list_groups_for_user", UserPoolId=user_pool_id,
+                      Username=user["Username"])["Groups"]
+        return ("verified" if verified else "awaiting_verification",
+                any(group["GroupName"] == "administrators" for group in groups))
+    except Exception:
+        # A provider error may echo the filter or the corresponding username.
+        raise RuntimeError("Unable to verify the selected administrator account.") from None
+
+
 def main(use_cli=False):
+    email_filter = _email_filter(os.environ.get(EMAIL_ENV))
     if use_cli:
         from check_admin_live import aws
         def call(service, method, **kwargs):
@@ -29,13 +69,7 @@ def main(use_cli=False):
     subscriptions = []
     for sub in call("sns", "list_subscriptions_by_topic", TopicArn=by_name["AlertTopic"])["Subscriptions"]:
         subscriptions.append({"protocol": sub["Protocol"], "confirmed": sub["SubscriptionArn"] != "PendingConfirmation"})
-    users = call("cognito-idp", "list_users", UserPoolId=outputs["UserPoolId"], Filter='email = "huynhhao080@gmail.com"', Limit=2)["Users"]
-    owner, administrator = "not_registered", False
-    if len(users) == 1:
-        attrs = {a["Name"]: a["Value"] for a in users[0]["Attributes"]}
-        owner = "verified" if users[0]["UserStatus"] == "CONFIRMED" and attrs.get("email_verified") == "true" else "awaiting_verification"
-        groups = call("cognito-idp", "admin_list_groups_for_user", UserPoolId=outputs["UserPoolId"], Username=users[0]["Username"])["Groups"]
-        administrator = any(g["GroupName"] == "administrators" for g in groups)
+    owner, administrator = _selected_admin_status(call, outputs.get("UserPoolId"), email_filter)
     alarm_names = [v["PhysicalResourceId"] for v in resources if v["ResourceType"] == "AWS::CloudWatch::Alarm"]
     alarms = call("cloudwatch", "describe_alarms", AlarmNames=alarm_names)["MetricAlarms"] if alarm_names else []
     alarm_report = [{"name": a["AlarmName"], "state": a["StateValue"], "actions_enabled": a["ActionsEnabled"], "has_alarm_action": bool(a.get("AlarmActions"))} for a in alarms]

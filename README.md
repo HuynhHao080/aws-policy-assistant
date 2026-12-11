@@ -2,7 +2,7 @@
 
 PolicyOS AI is a Vietnamese-language AWS application that helps a shop answer warranty, refund and delivery questions from published policies or a customer's private PDFs. Readers can inspect the cited page and its surrounding context. The public demo uses fictional shop content.
 
-**Release R7-RC2 · Deployed · Partial production acceptance · Ready for handover.** The deployment and public smoke were recorded on 8 December 2026 ICT. [Public demo](https://djreo5eptvwk5.cloudfront.net/) · [Public health endpoint](https://ctgt5w6emf.execute-api.ap-southeast-1.amazonaws.com/Prod/health)
+**Release R7-RC2 · Deployed · Partial production acceptance · Ready for handover.** The deployment was recorded on 8 December 2026 ICT. Public guest and health returned HTTP 200 on 11 December at about 22:34 ICT; health reported `healthy`. [Production guest UI](https://djreo5eptvwk5.cloudfront.net/) · [Public health endpoint](https://ctgt5w6emf.execute-api.ap-southeast-1.amazonaws.com/Prod/health)
 
 ## What the application does
 
@@ -47,7 +47,7 @@ For an authorized environment, configure an AWS profile and environment-specific
 | Historical live R6 | Profile B 11/13 verified. E2 failed grounding and X2 failed final source attribution. English OCR recognized 2/2 pages on the improved 300-DPI fixture. O1 failed answer acceptance, O2 was unexecuted and Vietnamese OCR missed on the exploratory fixture. |
 | R7-RC2 | Six targeted AI API cases, the authenticated production browser journey and ordinary UI upload remain unverified. The API-only campaign was closed because of runner scope and cleanup recovery limits. |
 
-Public demonstration can show the guest screen and replay the recorded R6 evidence for F1, 30 days on page 1, and C1, seven business days on page 2. Runtime delivery to both DLQs, execution of scheduled recovery and receipt of SNS email remain unverified for the release. After a hard Worker timeout, Recovery can replace `dispatch_id` before SQS redelivery, affecting the terminal DLQ signal. AWS Budgets alerts can be delayed. Use the account's billing records for actual cost.
+Production guest UInstration can show the guest screen and replay the recorded R6 evidence for F1, 30 days on page 1, and C1, seven business days on page 2. Runtime delivery to both DLQs, scheduled recovery and recipient-confirmed SNS delivery were verified on the separate QUEST 26 acceptance stack. The recorded production evidence for R7-RC2 retains its own scope. After a hard Worker timeout, Recovery can replace `dispatch_id` before SQS redelivery, affecting the terminal DLQ signal. AWS Budgets alerts can be delayed. Use the account's billing records for actual cost.
 
 ## Author
 
@@ -55,4 +55,8 @@ Public demonstration can show the guest screen and replay the recorded R6 eviden
 
 ## FCAJ / DNTU submission checkpoint
 
-Production R7-RC2 retains **60/63 strict SS1 conformance** and **57 routes / 56 JWT**. This candidate implements **63/63 offline**, with the final **56 routes / 55 JWT** contract. It has not been deployed. Runtime acceptance is partial. See the [traceability matrix](docs/fcaj/final-submission/TRACEABILITY.csv), [test evidence](docs/fcaj/final-submission/TESTING.md), and [deployment status](docs/fcaj/final-submission/DEPLOYMENT.md).
+Production R7-RC2 retains **60/63 strict SS1 conformance** and **57 routes / 56 JWT**. The separate QUEST 26 acceptance stack recorded **63 PASS / 0 PARTIAL / 0 FAIL** for deployed application commit `8d52458`, with **56 routes / 55 JWT** and only `GET /health` public. The accepted evidence includes native redrive, scheduled recovery and owner-confirmed SNS mailbox delivery. Use the recorded demo for the SS1 acceptance environment.
+
+The [sanitized FCAJ/DNTU handover ZIP](https://github.com/HuynhHao080/aws-policy-assistant/releases/tag/fcaj-2026-handover) is the reviewed distribution. The documentation and operational tooling update does not redeploy either environment.
+
+[Traceability matrix](docs/fcaj/final-submission/TRACEABILITY.csv) · [Test ledger](docs/fcaj/final-submission/CONSOLIDATED-TEST-LEDGER.md) · [Deployment status](docs/fcaj/final-submission/DEPLOYMENT.md) · [Release provenance](docs/fcaj/final-submission/RELEASE-PROVENANCE.md)

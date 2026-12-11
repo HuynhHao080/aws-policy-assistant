@@ -1,6 +1,6 @@
 # QUEST 26 — Nghiệm thu SS1 trên tài khoản cô lập
 
-Ứng viên QUEST 25 giữ 63/63 triển khai offline, 61/61 cấu hình, 29 nút và 34 kết nối. Production R7-RC2 vẫn ở mức 60/63 đã ghi nhận. CI của [PR #6](https://github.com/HuynhHao080/aws-policy-assistant/pull/6) áp dụng cho ứng viên đóng băng. QUEST 26 bổ sung công cụ triển khai và QA. Trạng thái 37 dòng runtime trong [ma trận SS1](TRACEABILITY.csv) giữ nguyên.
+Ứng viên QUEST 25 giữ 63/63 triển khai offline, 61/61 cấu hình, 29 nút và 34 kết nối. Production R7-RC2 vẫn ở mức 60/63 đã ghi nhận. CI của [PR #6](https://github.com/HuynhHao080/aws-policy-assistant/pull/6) áp dụng cho ứng viên đóng băng. QUEST 26 bổ sung công cụ triển khai và QA. Ở checkpoint chuẩn bị này, 37 dòng runtime chưa có đủ bằng chứng. Phần nghiệm thu hoàn tất sau đó ghi **63 PASS, 0 PARTIAL, 0 FAIL** trên stack nghiệm thu SS1 riêng tại `8d52458`. Xem các cột QUEST 26 trong [ma trận SS1](TRACEABILITY.csv), [triển khai](DEPLOYMENT.md) và [sổ kiểm thử](CONSOLIDATED-TEST-LEDGER.md). Các lệnh bên dưới là runbook lịch sử.
 
 ## Tiếp tục sau hai cổng AWS
 

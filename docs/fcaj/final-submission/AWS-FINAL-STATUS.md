@@ -1,0 +1,8 @@
+# AWS status at handover
+
+- **Acceptance stack.** The 11 December 2026 readback, after approximately 22:05 ICT, recorded `policyos-ss1-mgmt-q26` in `ap-southeast-1` at `UPDATE_COMPLETE`, 68 resource summaries, last update on 10 December at 18:57:32 UTC. The original 20:52 ICT cleanup deadline passed. No deletion receipt or extended authorization exists in the recorded handover.
+- **Production R7-RC2.** Guest HTTP 200 and public /health HTTP 200 with `status=healthy` at approximately 22:34 ICT on 11 December. No authenticated flow, live AI/OCR or acceptance-stack endpoint was invoked by this publication. No AWS infrastructure was modified.
+- **Cost.** The recorded QUEST 26 estimate is **USD 9.68 including USD 2 reserved for cleanup**, against the authorized USD 10 ceiling. This estimate covers its original window. Billing attribution for the stack remains incomplete and estimated charge records may arrive later. No new Cost Explorer request was made. QUEST 28's retention estimate through 15 December was **USD 0.25–0.80 incremental** under low usage, for a projected USD 9.93–10.48 including reserve. This is not a billing reconciliation, approval or hard cap.
+- **Owner decision.** Either authorize acceptance-only teardown after matching exact stack, ownership and negative production scope, or authorize a new deadline and budget for retention. Preserve the USD 2 cleanup reserve. Teardown must reconcile the seven retained tables, two retained application buckets, object versions, and the acceptance-only artifacts and policies after CloudFormation reaches terminal state. Shared resources remain protected.
+
+Keep using the captured demo until a new operating window is explicitly authorized.
