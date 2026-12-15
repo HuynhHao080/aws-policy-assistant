@@ -1,14 +1,19 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/HuynhHao080/aws-policy-assistant/main/docs/readme/policyos-ai-hero.png" width="100%" alt="PolicyOS AI · AWS serverless policy assistant with page-level citations · Huỳnh Nhựt Hào">
+  <img src="https://raw.githubusercontent.com/HuynhHao080/aws-policy-assistant/main/docs/readme/policyos-ai-hero.png?design=editorial" width="100%" alt="PolicyOS AI · AWS serverless policy assistant with page-level citations. Example: 30 days, page 1. By Huỳnh Nhựt Hào.">
 </p>
 
 <p align="center">
-  <a href="https://huynhhao080.github.io/aws-internship-worklog/5-workshop/"><img src="https://raw.githubusercontent.com/HuynhHao080/aws-policy-assistant/main/docs/readme/workshop.png" width="390" alt="Open the hands-on Workshop in English or Vietnamese"></a>
-  <a href="https://huynhhao080.github.io/aws-internship-worklog/5-workshop/5.8-evidence/#ss1-live-recording"><img src="https://raw.githubusercontent.com/HuynhHao080/aws-policy-assistant/main/docs/readme/demo.png" width="390" alt="Watch the 30-second AWS acceptance recording"></a>
+  <a href="https://huynhhao080.github.io/aws-internship-worklog/5-workshop/"><img src="https://raw.githubusercontent.com/HuynhHao080/aws-policy-assistant/main/docs/readme/workshop.png?design=editorial" width="176" alt="Workshop · Step-by-step lab in English and Vietnamese"></a>
+  <a href="https://huynhhao080.github.io/aws-internship-worklog/5-workshop/5.8-evidence/#ss1-live-recording"><img src="https://raw.githubusercontent.com/HuynhHao080/aws-policy-assistant/main/docs/readme/demo.png?design=editorial" width="176" alt="AWS Demo · 30-second acceptance recording"></a>
+  <a href="https://huynhhao080.github.io/aws-internship-worklog/5-workshop/5.3-architecture/"><img src="https://raw.githubusercontent.com/HuynhHao080/aws-policy-assistant/main/docs/readme/architecture.png?design=editorial" width="176" alt="Architecture · AWS diagram and Console evidence"></a>
+  <a href="https://github.com/HuynhHao080/aws-policy-assistant/releases/tag/fcaj-2026-handover"><img src="https://raw.githubusercontent.com/HuynhHao080/aws-policy-assistant/main/docs/readme/release.png?design=editorial" width="176" alt="Release · reviewed ZIP and checksum"></a>
 </p>
+
 <p align="center">
-  <a href="https://huynhhao080.github.io/aws-internship-worklog/5-workshop/5.3-architecture/"><img src="https://raw.githubusercontent.com/HuynhHao080/aws-policy-assistant/main/docs/readme/architecture.png" width="390" alt="View the AWS architecture diagram and Console evidence"></a>
-  <a href="https://github.com/HuynhHao080/aws-policy-assistant/releases/tag/fcaj-2026-handover"><img src="https://raw.githubusercontent.com/HuynhHao080/aws-policy-assistant/main/docs/readme/release.png" width="390" alt="Open the reviewed FCAJ handover release and checksum"></a>
+  <a href="https://github.com/HuynhHao080/aws-policy-assistant/blob/main/docs/api-contract.md"><img src="https://raw.githubusercontent.com/HuynhHao080/aws-policy-assistant/main/docs/readme/api-contract.png?design=editorial" width="176" alt="API Contract · routes and authorization"></a>
+  <a href="https://github.com/HuynhHao080/aws-policy-assistant/blob/main/docs/reproducibility/README.md"><img src="https://raw.githubusercontent.com/HuynhHao080/aws-policy-assistant/main/docs/readme/local-build.png?design=editorial" width="176" alt="Build Locally · setup and verification"></a>
+  <a href="https://github.com/HuynhHao080/aws-policy-assistant/blob/main/docs/fcaj/final-submission/TRACEABILITY.csv"><img src="https://raw.githubusercontent.com/HuynhHao080/aws-policy-assistant/main/docs/readme/traceability.png?design=editorial" width="176" alt="Traceability · 63-row SS1 acceptance matrix"></a>
+  <a href="https://github.com/HuynhHao080/aws-policy-assistant/blob/main/docs/fcaj/final-submission/CONSOLIDATED-TEST-LEDGER.md"><img src="https://raw.githubusercontent.com/HuynhHao080/aws-policy-assistant/main/docs/readme/test-ledger.png?design=editorial" width="176" alt="Test Ledger · recorded offline and live evidence"></a>
 </p>
 
 <p align="center">
