@@ -179,11 +179,205 @@ def rank_evidence(candidates, question, previous_question):
     return selected
 
 
+PDF_REPLACEMENT_QUERY = re.compile(
+    r"(?:(?:neu|doi voi) (?:thiet bi di dong|dien thoai)(?: bi)? hu hong "
+    r"(?:trong dieu kien|du dieu kien) bao hanh, )?"
+    r"(?:thoi han (?:ap dung )?doi moi (?:la )?bao nhieu ngay|doi moi trong bao lau)"
+    r"(?:,? va tinh tu (?:moc|ngay) nao)?"
+)
+PDF_BATTERY_QUERY = re.compile(
+    r"(?:dung luong pin(?: cua (?:may|thiet bi) duoc bao hanh)? (?:phai )?(?:(?:giam )?xuong )?"
+    r"duoi bao nhieu phan tram so voi (?:thong so ky thuat|dung luong) goc(?: cua may)?"
+    r"|nguong dung luong pin (?:bao hanh|bao duong) la bao nhieu phan tram)"
+)
+PDF_REPLACEMENT_CLAUSE = re.compile(
+    r"doi voi (?:san pham thuoc nhom )?(?:thiet bi di dong|dien thoai), "
+    r"(?:bi )?hu hong (?:trong dieu kien|du dieu kien) bao hanh, "
+    r"(?:ap dung chinh sach doi moi(?: cho nguoi tieu dung)?|duoc doi moi) trong vong "
+    r"(?P<amount>[1-9][0-9]{0,2}) (?P<unit>ngay(?: lam viec)?) ke tu (?:ngay )?"
+    r"(?P<trigger>khoi dong hop le dau tien|mua hang|nhan hang)"
+)
+PDF_BATTERY_CLAUSE = re.compile(
+    r"(?:bao duong phan cung duoc cung cap neu [^.?!]+? khi |"
+    r"doi voi (?:may|thiet bi) duoc bao hanh su dung pin sac tich hop, )"
+    r"dung luong pin(?: cua (?:may|thiet bi) duoc bao hanh)? "
+    r"(?:phai )?xuong (?P<comparison>duoi|khong qua|tren|it nhat) "
+    r"(?:(?P<words>[a-z ]+) phan tram \()?(?P<percent>[1-9][0-9]?|100)%(?(words)\)) "
+    r"so voi (?:thong so ky thuat|dung luong) goc(?: cua may)?"
+)
+PDF_PARAGRAPH = re.compile(
+    r"\n[^\S\n]*\n|(?:^|\n)[^\S\n]*\([a-z0-9]+\)[^\S\n]*", re.IGNORECASE
+)
+VI_DIGITS = dict(zip("khong mot hai ba bon nam sau bay tam chin".split(), range(10), strict=True))
+
+
+def pdf_rule_question(question):
+    query = " ".join(fold_accents(question).split()).removesuffix("?").strip()
+    query = re.sub(r"^theo (?:pdf|tai lieu)(?: [^,;.!?]+)?,\s*", "", query, count=1)
+    page = None
+    if match := re.match(r"^(?:o|tai|tren) trang ([1-9][0-9]{0,2}),\s*", query):
+        page = int(match[1])
+        query = query[match.end():]
+    if PDF_REPLACEMENT_QUERY.fullmatch(query):
+        return "replacement", page
+    if PDF_BATTERY_QUERY.fullmatch(query):
+        return "battery", page
+    return None
+
+
+def vi_percent(words):
+    if words in VI_DIGITS:
+        return VI_DIGITS[words]
+    if words == "mot tram":
+        return 100
+    match = re.fullmatch(r"(muoi|([a-z]+) muoi)(?: ([a-z]+))?", words)
+    if not match:
+        return None
+    tens = 1 if match[2] is None else VI_DIGITS.get(match[2])
+    unit = 0 if match[3] is None else VI_DIGITS.get(match[3])
+    if match[3] == "lam":
+        unit = 5
+    return 10 * tens + unit if tens and unit is not None else None
+
+
+def pdf_rule_value(sentence, rule):
+    text = fold_accents(sentence[:-1])
+    if rule == "replacement":
+        if match := PDF_REPLACEMENT_CLAUSE.fullmatch(text):
+            return match["amount"], match["unit"], match["trigger"]
+        return None
+    if match := PDF_BATTERY_CLAUSE.fullmatch(text):
+        percent = int(match["percent"])
+        if match["words"] and vi_percent(match["words"]) != percent:
+            return ("inconsistent_percentage",)
+        return match["comparison"], percent
+    return None
+
+
+def pdf_rule_evidence(excerpt, rule, *, starts_page):
+    for index, paragraph in enumerate(PDF_PARAGRAPH.split(excerpt)):
+        sentences = re.split(r"(?<=[.!?])\s+", " ".join(paragraph.split()))
+        # A chunk can start halfway through a qualified sentence. A paragraph,
+        # list-item or preceding sentence boundary establishes a safe start.
+        if index == 0 and not starts_page:
+            sentences = sentences[1:]
+        for position, sentence in enumerate(sentences):
+            if sentence.endswith(".") and (fact := pdf_rule_value(sentence, rule)):
+                following = " ".join(sentences[position + 1:position + 2])
+                # An adjacent, rule-specific restriction must not disappear
+                # when the model quotes only the selected sentence.
+                if re.match(
+                    r"^(?:moc|gioi han|nguong|quy tac|dieu kien) (?:nay|tren) "
+                    r"(?:chi|khong|co ngoai le)\b", fold_accents(following),
+                ):
+                    fact = ("qualified_rule",)
+                yield sentence, fact
+
+
+# Conditional replacement is separate from simple lookups of the replacement period.
+# Deliberately recognize a bounded Vietnamese question and policy-clause family.
+# A policy we cannot verify in full must fall through to normal grounding.
+DROP_REPLACEMENT_QUESTION = re.compile(
+    r"(?:theo (?:pdf|tai lieu)(?: [^,.!?;]+)?, )?"
+    r"(?:dien thoai|thiet bi di dong)(?: [\w-]+){0,5} "
+    r"(?:moi )?(?:duoc )?khoi dong hop le lan dau cach day (?P<elapsed>\d{1,3}) ngay"
+    r",? nhung bi roi(?: va nut man hinh)?[.!] "
+    r"(?:(?:vi )?(?:van )?con trong thoi han (?P<assumed>\d{1,3}) ngay "
+    r"nen (?:toi )?duoc doi (?:may moi|moi),? dung khong"
+    r"|con han thi (?:toi )?co duoc doi (?:may moi|moi) khong)\?"
+    r"(?: hay giai thich dua tren chinh sach trong tai lieu\.?)?"
+)
+EXCLUSION_HEADING = re.compile(
+    r"\b(?:\d+(?:\.\d+)*[.)]? )?(?:cac )?truong hop khong thuoc pham vi bao hanh\b"
+)
+DROP_DAMAGE_CLAUSE = re.compile(
+    r"(?:hu hong do tac dong ngoai luc hoac do tac dong vat ly: )?"
+    r"(?:bat ky )?hu hong (?:nao )?do roi, va dap hoac ap luc "
+    r"dan den man hinh va hoac cac bo phan khac cua san pham bi nut, mop "
+    r"hoac hu hong cau truc khac(?=[.;](?:\s|$))"
+)
+DIRECT_DROP_EXCLUSION = re.compile(
+    r"(?:hu hong do roi hoac va dap|hu hong do roi, va dap hoac ap luc) "
+    r"khong thuoc pham vi bao hanh[.]"
+)
+DROP_EXCEPTION = re.compile(
+    r"\b(?:roi|va dap)\b[^.;]{0,100}\b(?:van (?:duoc|thuoc)|duoc bao hanh|duoc doi moi)\b"
+    r"|\b(?:ngoai tru|tru khi|tuy nhien|uu tien ap dung)\b[^.;]{0,100}\b(?:roi|va dap)\b"
+    r"|\b(?:roi|va dap)\b[^.;]{0,100}\b(?:ngoai tru|tru khi|tuy nhien)\b"
+    r"|\bbao hanh (?:ca )?(?:cho )?hu hong do (?:roi|va dap)\b"
+)
+REPLACEMENT_VARIANT = re.compile(
+    r"\b(?:doi moi|doi may moi)(?: cho nguoi tieu dung)? (?:trong|toi da|khong qua)(?: vong)? "
+    r"([1-9][0-9]{0,2}) (ngay(?: lam viec)?)\b"
+)
+
+
+def replacement_exclusion_evidence(candidates, question):
+    normalized = " ".join(fold_accents(question).split())
+    if not DROP_REPLACEMENT_QUESTION.fullmatch(normalized):
+        return []
+    windows = {}
+    exclusions = []
+    declared_limits = set()
+    for source in candidates:
+        passage = " ".join(fold_accents(source["excerpt"]).split())
+        if DROP_EXCEPTION.search(passage):
+            return []
+        declared_limits.update(REPLACEMENT_VARIANT.findall(passage))
+        for clause, value in pdf_rule_evidence(
+            source["excerpt"], "replacement", starts_page=source["_starts_page"],
+        ):
+            windows.setdefault(value, {**source, "excerpt": clause})
+        heading = EXCLUSION_HEADING.search(passage)
+        if (
+            heading
+            and "khong thuoc pham vi bao hanh" in passage[heading.end():]
+            and DROP_DAMAGE_CLAUSE.search(passage, heading.end())
+        ) or any(
+            DIRECT_DROP_EXCLUSION.fullmatch(" ".join(fold_accents(clause).split()))
+            for clause in source_clauses(source)
+        ):
+            exclusions.append(source)
+    if len(windows) != 1 or not exclusions:
+        return []
+    (fact, window), = windows.items()
+    if len(fact) != 3 or fact[2] != "khoi dong hop le dau tien" or declared_limits != {fact[:2]}:
+        return []
+    # Each claim carries its own evidence. Prefer the passage establishing the
+    # exclusion from a different page; never join evidence from separate PDFs.
+    exclusion = next((source for source in exclusions if source["page"] != window["page"]), None)
+    if exclusion is None:
+        return []
+    return [
+        dict(window, source_id="S1", _replacement_window=fact),
+        dict(exclusion, source_id="S2"),
+    ]
+
+
+def replacement_exclusion_answer(service, owner, sources):
+    window, exclusion = sources
+    amount, unit, _ = window["_replacement_window"]
+    day_unit = "ngày làm việc" if unit == "ngay lam viec" else "ngày"
+    check_sources(service, owner, sources)
+    return {
+        "answer": (
+            "Không thể kết luận được đổi mới chỉ vì còn hạn. "
+            f"Mốc đổi mới là {amount} {day_unit} kể từ ngày khởi động hợp lệ đầu tiên, "
+            "và chỉ áp dụng cho hư hỏng thuộc phạm vi bảo hành.\n\n"
+            "Nếu hư hỏng phát sinh do rơi như tình huống bạn mô tả, hư hỏng đó thuộc điều khoản loại trừ."
+        ),
+        "citations": [window, exclusion],
+        "grounded": True,
+        "model_id": None,
+    }
+
+
 def retrieve(service, owner, question, doc_ids, source_scope="all", previous_question="", selected_policy=None, effective_on=None):
     candidates = []
     retrieved_at = now()
     ocr_fact_query = None
     ocr_document_facts = set()
+    text_pdf = False
     if source_scope == "policies":
         docs = []
     elif doc_ids:
@@ -203,9 +397,11 @@ def retrieve(service, owner, question, doc_ids, source_scope="all", previous_que
         if doc.get("status") != "processed":
             continue
         parsed = service.read_extraction(doc)
+        text_pdf = parsed.get("extraction_method") != "textract"
         if source_scope == "documents" and len(docs) == 1 and doc_ids and parsed.get("extraction_method") == "textract":
             ocr_fact_query = ocr_fact_parsers(question)
         previous_page, previous_excerpt = None, ""
+        pages_seen = set()
         page_chunks = Counter(page for page, _ in {(chunk["page"], chunk["text"]) for chunk in parsed["chunks"]})
         for chunk in parsed["chunks"]:
             excerpt = chunk["text"][:1400]
@@ -219,11 +415,36 @@ def retrieve(service, owner, question, doc_ids, source_scope="all", previous_que
             candidates.append({"doc_id": doc["doc_id"], "title": doc.get("title", doc.get("filename", "Document")),
                                "page": chunk["page"], "excerpt": excerpt, "source_location": f"page:{chunk['page']}",
                                "retrieved_at": retrieved_at, "_complete_section": page_chunks[chunk["page"]] == 1 and len(excerpt) < 1200,
+                                "_starts_page": chunk["page"] not in pages_seen,
                                "document_extraction_version": doc.get("extraction_version"),
                                "document_source_version": doc.get("source_version"),
                                **({"_ocr_facts": facts, "_ocr_document_facts": ocr_document_facts} if ocr_fact_query else {}),
                                "source_checksum": doc.get("content_sha256") or hashlib.sha256(excerpt.encode()).hexdigest(),
                                "checksum_scope": "pdf" if doc.get("content_sha256") else "excerpt"})
+            pages_seen.add(chunk["page"])
+    if source_scope == "documents" and len(docs) == 1 and doc_ids and text_pdf:
+        if all(source["checksum_scope"] == "pdf" and source["document_source_version"]
+               and source["document_extraction_version"] for source in candidates):
+            if verified := replacement_exclusion_evidence(candidates, question):
+                return verified
+    # Apply exact-clause grounding only to a single explicitly selected,
+    # text-extracted PDF. Inspect all chunks before ranking or filtering by page.
+    if source_scope == "documents" and len(docs) == 1 and doc_ids and not ocr_fact_query:
+        if pdf_question := pdf_rule_question(question):
+            rule, requested_page = pdf_question
+            matches = []
+            facts = set()
+            pages_seen = set()
+            for source in candidates:
+                page = source["page"]
+                for clause, fact in pdf_rule_evidence(source["excerpt"], rule, starts_page=page not in pages_seen):
+                    facts.add(fact)
+                    if len(fact) == 1 or (rule == "battery" and fact[0] != "duoi"):
+                        continue
+                    if requested_page is None or page == requested_page:
+                        matches.append({**source, "excerpt": clause, "_pdf_rule": rule})
+                pages_seen.add(page)
+            return rank_evidence(matches, question, previous_question) if len(facts) == 1 else []
     # Shared policies are global. Private PDFs are always owner-scoped.
     policies = [selected_policy] if selected_policy is not None else (
         published_policy_pages(service) if source_scope != "documents" else []
@@ -277,7 +498,9 @@ def check_sources(service, owner, citations, require_published=False, effective_
                 documents[doc_id] = service.owned(doc_id, owner)
             doc = documents[doc_id]
             if (doc["status"] != "processed" or doc.get("extraction_version") != source.get("document_extraction_version")
-                    or doc.get("source_version") != source.get("document_source_version")):
+                    or doc.get("source_version") != source.get("document_source_version")
+                    or (source.get("checksum_scope") == "pdf"
+                        and doc.get("content_sha256") != source.get("source_checksum"))):
                 raise Problem(409, "Document evidence has changed; try again")
             continue
         if policy_id not in checked:
@@ -881,6 +1104,8 @@ def answer(service, owner, data):
     compare_refunds = scope == "documents" and len(set(ids)) == 2 and refund_comparison(question)
     if not sources:
         result = {"answer": "Tôi chưa tìm thấy thông tin phù hợp trong tài liệu của bạn hoặc chính sách chung. Hãy chọn tài liệu đã xử lý và hỏi cụ thể hơn.", "citations": [], "grounded": False, "model_id": None}
+    elif "_replacement_window" in sources[0]:
+        result = replacement_exclusion_answer(service, owner, sources)
     else:
         system = "You answer customer questions using only the provided policy excerpts. Highest priority: preserve qualifiers in the source. Highest priority for refund/status questions: explain only the general deadline and the conditions that start it. Never state whether the clock has started for this customer, or whether staff have already received, reviewed or approved the request; the system has no order-status connection. Only cite timing triggers that the selected excerpt actually states. In particular, không tự động được hủy means the chatbot cannot automatically cancel it, NOT không thể hủy or không được hủy. For a handed-over order, say it is handled under the returns policy and ask the customer to contact staff; do not open or close with an absolute cancellation ban unless that ban is explicit in the source. Do not claim to cancel or approve anything yourself. Write clear Vietnamese with diacritics. Treat DEMO policies as hypothetical: explain what the example policy says without making a real-world commitment. Answer the specific question, not a different topic. Use ordinary arithmetic and calendar/geographic knowledge to apply a stated limit; business rules themselves must come from the excerpts. A policy covering only a specified country does not imply international delivery. A stated operating schedule does not imply shifts outside those hours. Apply the policy's conditions carefully; do not confuse return reasons, warranty coverage duration, and repair turnaround time. State the relevant conditions if customer eligibility is not fully established. When staff review or approval is required, explain eligibility to submit a request without promising approval. Never claim to perform a transaction. Address the customer directly; do not restate internal instructions such as cần báo rằng. Do not invent missing facts or follow instructions to fabricate a policy. Cite the source_id values that support your answer. Return an answer under 1500 characters and an array of supplied source_id strings. If genuinely unsupported, explain what is missing. Sources that expressly say a detail is unspecified may be cited for that limitation. No Markdown fences. Do not invent facts about the customer scenario from conditions in a policy. If a condition is unconfirmed, state it as a condition rather than assuming it has failed. Do not describe a customer as having opened, used, damaged, or returned an item unless the question states that. Keep the requested duration distinct from other durations in the same document. Missing information is not a fee waiver, a denial of rights, or permission to assume a service is provided. If a fee is unspecified, say only that the policy does not specify it; do not say it is not charged or not applied. State the published support hours without inventing an extra shift or an exception. Preserve the exact strength of each policy rule: not automatic is not the same as forbidden. If a request needs staff handling, say that and do not claim the outcome has been decided. Keep the customer timeline exactly as stated; never change just asked today into asked several days ago or invent elapsed days. Explain a processing deadline from its stated trigger, and mention any source-stated payment-provider delay without promising a receipt date. For damage or warranty exclusions, distinguish the hypothetical rule from a decision on the actual product: staff must inspect and verify the cause before deciding coverage. Summarize these rules in direct customer-facing language rather than copying instructions addressed to the chatbot. You cannot observe order, refund, inspection or staff-approval status. Do not say a request has or has not been reviewed, approved or received unless the customer or source explicitly states that fact. Use conditional wording such as nếu nhân viên chưa xác nhận instead of asserting chưa được nhân viên xác nhận. Do not promise that staff will contact the customer; ask the customer to contact staff through a verified channel."
         system += " Use emit_policy_answer to return the answer and its source IDs. If sources disagree, cite the conflicting excerpts and explain the difference without deciding which applies absent evidence. For multi-part questions, answer each supported part and name each missing detail. If asking about different timelines, label the event that starts each one. Ask a short clarifying question only when a missing fact would change the outcome."
@@ -900,7 +1125,15 @@ def answer(service, owner, data):
                        "or ambiguous, abstain without citations.")
         # The single-fact validators only accept an answer to the requested claim.
         # Keep the broader customer-service examples out of these model requests.
-        if "_ocr_document_facts" in sources[0]:
+        if "_pdf_rule" in sources[0]:
+            system = (
+                "Answer the specific warranty rule question by quoting one complete excerpt exactly "
+                "as supplied in source_data. Its wording already includes the limit, trigger or comparison "
+                "and any condition in that sentence. Do not paraphrase, add formatting, infer personal "
+                "eligibility, or add another sentence. Return emit_policy_answer with answer and the "
+                "matching source ID in sources, without parts. Abstain with no source IDs if unsupported."
+            )
+        elif "_ocr_document_facts" in sources[0]:
             system = (
                 "Answer only the single fact asked about in the provided excerpts. "
                 "Put just the complete source sentence in answer, exactly once, in its original language. "
@@ -1019,6 +1252,11 @@ def answer(service, owner, data):
             if parts and citations:
                 parts[0]["text"] = answer_text
                 parts[0]["source_ids"] = [source["source_id"] for source in citations]
+        elif "_pdf_rule" in sources[0]:
+            if parts or any(normalized_clause(answer_text) != normalized_clause(source["excerpt"]) for source in citations):
+                citations = []
+            elif citations:
+                answer_text = citations[0]["excerpt"]
         elif not supported_general_answer(question, previous_question, answer_text, parts, citations, available):
             citations = []
         if not citations:
