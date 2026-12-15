@@ -1,30 +1,15 @@
-<p align="center">
-  <img src="https://raw.githubusercontent.com/HuynhHao080/aws-policy-assistant/main/docs/readme/policyos-ai-hero.png?design=editorial" width="100%" alt="PolicyOS AI · AWS serverless policy assistant with page-level citations. Example: 30 days, page 1. By Huỳnh Nhựt Hào.">
-</p>
+# PolicyOS AI
 
-<p align="center">
-  <a href="https://huynhhao080.github.io/aws-internship-worklog/5-workshop/"><img src="https://raw.githubusercontent.com/HuynhHao080/aws-policy-assistant/main/docs/readme/workshop.png?design=editorial" width="176" alt="Workshop · Step-by-step lab in English and Vietnamese"></a>
-  <a href="https://huynhhao080.github.io/aws-internship-worklog/5-workshop/5.8-evidence/#ss1-live-recording"><img src="https://raw.githubusercontent.com/HuynhHao080/aws-policy-assistant/main/docs/readme/demo.png?design=editorial" width="176" alt="AWS Demo · 30-second acceptance recording"></a>
-  <a href="https://huynhhao080.github.io/aws-internship-worklog/5-workshop/5.3-architecture/"><img src="https://raw.githubusercontent.com/HuynhHao080/aws-policy-assistant/main/docs/readme/architecture.png?design=editorial" width="176" alt="Architecture · AWS diagram and Console evidence"></a>
-  <a href="https://github.com/HuynhHao080/aws-policy-assistant/releases/tag/fcaj-2026-handover"><img src="https://raw.githubusercontent.com/HuynhHao080/aws-policy-assistant/main/docs/readme/release.png?design=editorial" width="176" alt="Release · reviewed ZIP and checksum"></a>
-</p>
+[![Workshop](https://img.shields.io/badge/Workshop-216956?style=flat-square)](https://huynhhao080.github.io/aws-internship-worklog/vi/5-workshop/)
+[![Xem demo](https://img.shields.io/badge/Xem%20demo-334155?style=flat-square)](https://huynhhao080.github.io/aws-internship-worklog/5-workshop/5.8-evidence/#ss1-live-recording)
+[![Kiến trúc AWS](https://img.shields.io/badge/Ki%E1%BA%BFn%20tr%C3%BAc%20AWS-334155?style=flat-square)](https://huynhhao080.github.io/aws-internship-worklog/5-workshop/5.3-architecture/)
+[![Bản phát hành](https://img.shields.io/badge/B%E1%BA%A3n%20ph%C3%A1t%20h%C3%A0nh-334155?style=flat-square)](https://github.com/HuynhHao080/aws-policy-assistant/releases/tag/fcaj-2026-handover)
+[![API](https://img.shields.io/badge/API-334155?style=flat-square)](https://github.com/HuynhHao080/aws-policy-assistant/blob/main/docs/api-contract.md)
+[![Chạy local](https://img.shields.io/badge/Ch%E1%BA%A1y%20local-334155?style=flat-square)](https://github.com/HuynhHao080/aws-policy-assistant/blob/main/docs/reproducibility/README.md)
+[![Ma trận nghiệm thu](https://img.shields.io/badge/Ma%20tr%E1%BA%ADn%20nghi%E1%BB%87m%20thu-334155?style=flat-square)](https://github.com/HuynhHao080/aws-policy-assistant/blob/main/docs/fcaj/final-submission/TRACEABILITY.csv)
+[![Kiểm thử](https://img.shields.io/badge/Ki%E1%BB%83m%20th%E1%BB%AD-334155?style=flat-square)](https://github.com/HuynhHao080/aws-policy-assistant/blob/main/docs/fcaj/final-submission/CONSOLIDATED-TEST-LEDGER.md)
 
-<p align="center">
-  <a href="https://github.com/HuynhHao080/aws-policy-assistant/blob/main/docs/api-contract.md"><img src="https://raw.githubusercontent.com/HuynhHao080/aws-policy-assistant/main/docs/readme/api-contract.png?design=editorial" width="176" alt="API Contract · routes and authorization"></a>
-  <a href="https://github.com/HuynhHao080/aws-policy-assistant/blob/main/docs/reproducibility/README.md"><img src="https://raw.githubusercontent.com/HuynhHao080/aws-policy-assistant/main/docs/readme/local-build.png?design=editorial" width="176" alt="Build Locally · setup and verification"></a>
-  <a href="https://github.com/HuynhHao080/aws-policy-assistant/blob/main/docs/fcaj/final-submission/TRACEABILITY.csv"><img src="https://raw.githubusercontent.com/HuynhHao080/aws-policy-assistant/main/docs/readme/traceability.png?design=editorial" width="176" alt="Traceability · 63-row SS1 acceptance matrix"></a>
-  <a href="https://github.com/HuynhHao080/aws-policy-assistant/blob/main/docs/fcaj/final-submission/CONSOLIDATED-TEST-LEDGER.md"><img src="https://raw.githubusercontent.com/HuynhHao080/aws-policy-assistant/main/docs/readme/test-ledger.png?design=editorial" width="176" alt="Test Ledger · recorded offline and live evidence"></a>
-</p>
-
-<p align="center">
-  <a href="https://huynhhao080.github.io/aws-internship-worklog/vi/5-workshop/"><strong>Workshop tiếng Việt</strong></a>
-  ·
-  <a href="https://huynhhao080.github.io/aws-internship-worklog/5-workshop/"><strong>English Workshop</strong></a>
-  ·
-  <a href="https://github.com/HuynhHao080/aws-policy-assistant/actions/workflows/ci.yml"><img src="https://github.com/HuynhHao080/aws-policy-assistant/actions/workflows/ci.yml/badge.svg?branch=main" alt="Policy Assistant CI status on main"></a>
-</p>
-
-## PolicyOS AI
+[Workshop tiếng Việt](https://huynhhao080.github.io/aws-internship-worklog/vi/5-workshop/) · [English Workshop](https://huynhhao080.github.io/aws-internship-worklog/5-workshop/)
 
 PolicyOS AI helps a shop answer warranty, refund, and delivery questions from published policies and a customer’s private PDFs. A customer can open the cited page and read the surrounding clause before deciding what to do. The public app uses fictional shop policies.
 
